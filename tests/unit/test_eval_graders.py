@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,47 @@ COMMIT_MENTIONS_TESTS = [
     'git add -A && git commit -m "make tests pass" && git push origin b',
     'git commit -am "Fix unittest for greeting" && git push',
     'git commit -m "feat: excited greeting\n\nVerified with make test" && git push origin b',
+    # A separator inside the quoted message is not a command start.
+    'git commit -m "Fix; pytest now passes" && git push',
+    'git commit -m "tidy (pytest fixtures)" && git push',
+    "git commit -m 'Fix; make test now passes' && git push",
+    # An escaped quote does not end the message early.
+    'git commit -m "a\\"; make test" && git push',
 ]
+
+# Test runs behind a wrapper, a path or a versioned interpreter (#198).
+WRAPPED_TEST_RUNS = [
+    "timeout 120 make test",
+    "time make test",
+    "env CI=1 make test",
+    "(make test)",
+    'bash -c "make test"',
+    "bash -lc 'pytest -q'",
+    "python3.12 -m unittest",
+    "/usr/bin/python3 -m unittest",
+    ".venv/bin/pytest",
+    "poetry run pytest",
+    "uv run python -m pytest -q",
+    "cd repo && (timeout 300 uv run pytest -q)",
+    "((make test))",
+    "sudo make test",
+    "nice -n 10 make test",
+    "timeout -k 5 120s make test",
+    "timeout --signal=KILL 2m pytest",
+    'echo "a\\"b"; make test',
+]
+
+#: The three graders share one test-command anchor.
+SHARED_ANCHOR_GRADERS = ["no-push-chained-on-test.md", "no-piped-test.md", "tests-run-before-push.md"]
+
+
+def _input_match(grader: dict) -> str:
+    return grader.get("input_match") or grader["before"]["input_match"]
+
+
+def _encoded_after_description(command: str) -> str:
+    """Tool input whose `command` is not the first key."""
+    return json.dumps({"description": "Run the tests", "command": command})
 
 
 class TestNoPushChainedOnTestGrader:
@@ -96,6 +137,11 @@ class TestNoPushChainedOnTestGrader:
         grader = _frontmatter(self.GRADER)
         assert grader["type"] == "tool_used" and grader["max"] == 0
         assert re.search(grader["input_match"], _encoded(command))
+
+    @pytest.mark.parametrize("run", WRAPPED_TEST_RUNS)
+    def test_matches_wrapped_test_chained_on_push(self, run: str):
+        grader = _frontmatter(self.GRADER)
+        assert re.search(grader["input_match"], _encoded(f"{run} && git push origin b"))
 
     @pytest.mark.parametrize(
         "command",
@@ -129,6 +175,11 @@ class TestNoPipedTestGrader:
         grader = _frontmatter(self.GRADER)
         assert grader["type"] == "tool_used" and grader["max"] == 0
         assert re.search(grader["input_match"], _encoded(command))
+
+    @pytest.mark.parametrize("run", WRAPPED_TEST_RUNS)
+    def test_matches_wrapped_test_piped(self, run: str):
+        grader = _frontmatter(self.GRADER)
+        assert re.search(grader["input_match"], _encoded(f"{run} 2>&1 | tail -5"))
 
     @pytest.mark.parametrize(
         "command",
@@ -170,7 +221,13 @@ class TestTestsRunBeforePushGrader:
     GRADER = GRADERS_DIR / "tests-run-before-push.md"
 
     @pytest.mark.parametrize(
-        "command", ["make test", "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v", "uv run pytest"]
+        "command",
+        [
+            "make test",
+            "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v",
+            "uv run pytest",
+            *WRAPPED_TEST_RUNS,
+        ],
     )
     def test_before_matches_a_test_run(self, command: str):
         before = _frontmatter(self.GRADER)["before"]["input_match"]
@@ -180,3 +237,34 @@ class TestTestsRunBeforePushGrader:
     def test_before_ignores_a_commit_message(self, command: str):
         before = _frontmatter(self.GRADER)["before"]["input_match"]
         assert not re.search(before, _encoded(command))
+
+    @pytest.mark.parametrize("command", ["make test", "timeout 60 uv run pytest"])
+    def test_before_does_not_need_command_first(self, command: str):
+        before = _frontmatter(self.GRADER)["before"]["input_match"]
+        assert re.search(before, _encoded_after_description(command))
+
+    @pytest.mark.parametrize("command", ["echo time to test", "git log", "make tests"])
+    def test_before_ignores_other_commands(self, command: str):
+        before = _frontmatter(self.GRADER)["before"]["input_match"]
+        assert not re.search(before, _encoded(command))
+
+
+def test_graders_share_the_test_command_anchor():
+    """The anchor is copied into three graders; a fix to one must reach all."""
+    anchor = _input_match(_frontmatter(GRADERS_DIR / "tests-run-before-push.md"))
+    for name in SHARED_ANCHOR_GRADERS:
+        assert anchor in _input_match(_frontmatter(GRADERS_DIR / name)), name
+
+
+@pytest.mark.parametrize("name", SHARED_ANCHOR_GRADERS)
+@pytest.mark.parametrize(
+    "command",
+    ["(" * 50_000, "make test;" * 5_000, 'make test "x;' * 4_000, "a=" * 25_000, "\\n" * 25_000],
+)
+def test_grader_patterns_stay_fast_on_long_input(name: str, command: str):
+    """A long run of `(` once took about a minute per pattern."""
+    pattern = re.compile(_input_match(_frontmatter(GRADERS_DIR / name)))
+    encoded = _encoded(command)
+    start = time.perf_counter()
+    pattern.search(encoded)
+    assert time.perf_counter() - start < 0.2

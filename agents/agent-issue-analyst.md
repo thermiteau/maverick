@@ -3,7 +3,7 @@ name: agent-issue-analyst
 description: Reads a GitHub issue, explores the codebase, and produces a solution design. Dispatched by do-issue-solo and do-issue-guided as a subagent so that codebase exploration does not consume the caller's context window.
 color: cyan
 maxTurns: 100
-disallowedTools: Edit, Write, NotebookEdit
+disallowedTools: Edit, NotebookEdit
 skills:
 - mav-github-issue-workflow
 - mav-create-solution-design
@@ -82,7 +82,7 @@ Return a structured message containing:
 ## What You Do NOT Do
 
 - Do not create branches
-- Do not modify source code
+- Do not modify source code, and do not write any file except the `.maverick/tmp/design-<issue>.md` body you post (you have the Write tool for that file only; Edit is denied)
 - Do not create the implementation plan (that is the agent-github-issue-planner agent's job)
 - Do not proceed beyond the design phase
 

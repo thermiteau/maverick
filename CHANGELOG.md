@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`maverick coord authorize` takes a list of issues** (#170).
+  `maverick coord authorize <repo> --issues 791,808,814 infra` (comma-separated
+  and/or repeated; `--label` and `--milestone` select open issues) verifies each
+  issue exactly as the single-issue form does, through the same function, and
+  writes each grant only into that issue's own story worktree, never the
+  caller's checkout, and only when the checkout's `origin` (or the URL
+  `gh repo view` reports) is `<repo>` on the host `gh` queries (`GH_HOST`,
+  else `github.com`). `<repo>` must be `owner/name`. Otherwise authorized
+  issues are reported `verified`, nothing is written, and stderr says
+  `no grant written: <reason>`; `--json` carries a `grants_written` count.
+  Issues that lack the authorization or fail to verify are
+  reported rather than failing the batch; one GitHub error does not stop the
+  rest. Output is a table or `--json`; exit 0 when every issue passed, 3 when
+  some did, 4 when none did, 2 for a usage error or invalid request. At most
+  50 distinct issues per call, numbers 1 to 9,999,999; duplicates are checked
+  once. The single-issue form is unchanged except that an existing grant file
+  holding valid JSON that is not an object is now overwritten instead of
+  crashing the command.
+
 ### Fixed
 
 - **The scope guard judges a commit or push in the directory git runs in**
@@ -35,6 +56,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   levels is looked up once and `gh pr merge --help` not at all; the
   `mav-scope-boundaries` wording on `xargs` says what happens; `ctx: Any` in
   `pr_guard_api.py` is a `Protocol`.
+- **The issue planner and analyst can write the body they post** (#191).
+  Both were `read_only`, which denies the Write tool, yet their templates
+  (and the `mav-github-issue-workflow` skill preloaded into them) tell them
+  to write the tasks or design body to `.maverick/tmp/` and post it with
+  `--body-file`; a stdin heredoc is no substitute, because worktree-isolated
+  agents have long heredocs refused. Both agents now declare
+  `writable_paths: [".maverick/tmp/*"]` (new `AgentConfig` field). On Claude
+  Code this gives them the Write tool for any path, confined to
+  `.maverick/tmp/` only by their prompts: they can create or overwrite any
+  file (as they already could with Bash); Edit and NotebookEdit stay denied.
+  Scope-guard enforcement is #206. On Kiro the `fs_write` deny rule
+  excludes the globs. A registry test fails when any agent's
+  prompt, or a skill preloaded into it, tells it to use a tool its
+  frontmatter denies.
+- **The test-run eval graders recognise wrapped test commands** (#198).
+  The command-position anchor shared by `tests-run-before-push`,
+  `no-push-chained-on-test` and `no-piped-test` now accepts `(`, `sudo`,
+  `env`, `time`, `nice`, `timeout [flags] N[smhd]`,
+  `poetry|uv|pdm|pipenv|hatch run`, `bash -c "…"`, a
+  path on the runner (`.venv/bin/pytest`, `/usr/bin/python3`) and a
+  versioned interpreter (`python3.12 -m unittest`). It finds `command` by
+  key rather than assuming it is the first, and skips separators inside a
+  quoted string (escaped quotes included), so
+  `git commit -m "Fix; pytest now passes" && git push` is no longer read as
+  a test run. They stay linear on long inputs when the call has no push.
+- **The eval trace printer redacts more key shapes** (#198): hyphenated
+  JSON keys (`"x-api-key": "…"`) and Python-dict style (`'api_key': '…'`).
+
+### Changed
+
+- **`maverick pr auth-scan` recognises e2e test code and takes path
+  globs** (#176). Code files under `__e2e__/` are test code, and so are
+  those under `e2e/` when no directory above it is named `src`, `lib`,
+  `app`, `pkg`, `internal` or `source` (so `src/crypto/e2e/session.ts`
+  is still scanned). This covers Playwright setup projects such as
+  `__e2e__/auth.setup.ts`; a `*.setup.ts` outside a test directory is still
+  scanned. Two new `scope_guards` keys, read like `auth_paths_exclude` from
+  the PR's base branch: `test_paths` (extra test globs) and
+  `auth_paths_exclude_paths` (globs excluded from the auth-path match, for
+  files such as an HTTP `Permissions-Policy` module). `**` spans
+  directories, `*` stays within one; matching is segment-wise, without
+  regular expressions. Refused with a warning: non-strings, empty entries,
+  entries over 200 characters, absolute paths, backslashes, `..` segments,
+  and globs whose every segment is `**` or only `*`/`?` (`**/*`, `**/?*`).
+  Accepted but warned on every scan, with the number of files excluded:
+  globs with no literal directory (`**/*.ts`, `*.*`), anchored only on one
+  top-level directory (`src/**`), or with wildcards at both ends
+  (`**/src/**`), and any glob that excluded more than 25 files. An `e2e/`
+  outside those source directories (`packages/crypto/e2e/`) is still
+  cleared, and no key can force it back into the scan yet. Every file a glob excludes is listed as
+  `excluded by project config` with its glob, and a PR that changes the
+  config still holds for a human.
 
 ## [5.4.0] - 2026-12-07
 

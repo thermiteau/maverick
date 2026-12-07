@@ -6,7 +6,7 @@ color: green
 maxTurns: 30
 effort: low
 omitClaudeMd: true
-disallowedTools: Edit, Write, NotebookEdit
+disallowedTools: Edit, NotebookEdit
 skills:
 - mav-github-issue-workflow
 - mav-create-tasks
@@ -92,7 +92,7 @@ checklist | sub-issues
 
 - Do not explore the codebase extensively — the design already identifies the affected areas
 - Do not create branches
-- Do not modify source code
+- Do not modify source code, and do not write any file except the `.maverick/tmp/tasks-<issue>.md` body you post (you have the Write tool for that file only; Edit is denied)
 - Do not execute any tasks
 
 ## Principles

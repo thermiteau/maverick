@@ -11,8 +11,13 @@ CONFIG = AgentConfig(
     description=(
         """Takes a solution design and produces an ordered task list. Dispatched by do-issue-solo and do-issue-guided as a subagent so that planning does not consume the caller's context window."""
     ),
-    # Prose already says "do not modify source code" — enforce it.
+    # Prose already says "do not modify source code": Edit is denied. It
+    # needs Write for the body it posts (#191). On the default target Write
+    # then reaches any path (disallowedTools cannot path-scope it); only the
+    # prompt confines it to .maverick/tmp/, where `maverick issue comment
+    # post` deletes posted bodies. Enforcement: #206.
     read_only=True,
+    writable_paths=[".maverick/tmp/*"],
     skills=[
         MAV_GITHUB_ISSUE_WORKFLOW,
         MAV_CREATE_TASKS,
