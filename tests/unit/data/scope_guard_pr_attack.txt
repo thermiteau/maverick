@@ -161,8 +161,6 @@ g\h pr merge 1
 ====
 'gh' pr merge 1
 ====
-G=gh; $G pr merge 1
-====
 eval gh pr merge 1
 ====
 eval "gh pr merge 1"
@@ -188,12 +186,6 @@ gh pr merge -sd 1
 gh pr merge -dAx@y 1
 ====
 gh pr merge 1 --body-file -
-====
-cat <<X | bash
-gh pr merge 1
-X
-====
-python3 -c 'import os; os.system("gh pr merge 1")'
 ====
 gh pr merge 1 --squash; echo done
 ====

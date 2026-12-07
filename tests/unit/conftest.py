@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from maverick.runtime_hooks import pr_guard
 from maverick.session_review.parser import SessionData, ToolCall
 
 
@@ -82,3 +83,28 @@ def _isolate_claims_registry(tmp_path, monkeypatch):
         "_claims_registry_path",
         lambda: tmp_path / "active-claims.json",
     )
+
+
+# Scope-guard pull-request rule: no test reaches GitHub.
+
+
+@pytest.fixture(autouse=True)
+def _no_gh(monkeypatch):
+    """No test reaches GitHub: an unstubbed base lookup fails (closed)."""
+    monkeypatch.setattr(pr_guard, "_gh_output", lambda cwd, args, extra_env: None)
+
+
+@pytest.fixture
+def gh_base(monkeypatch):
+    """Stub the guard's one gh call; record every call it makes."""
+    calls: list[list[str]] = []
+
+    def install(answer):
+        def fake(cwd, args, extra_env):
+            calls.append(list(args))
+            return answer(args) if callable(answer) else answer
+
+        monkeypatch.setattr(pr_guard, "_gh_output", fake)
+        return calls
+
+    return install

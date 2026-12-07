@@ -112,9 +112,12 @@ The branching layout is driven by the per-project config in
 with the CLI:
 
 ```bash
-STORY_BASE=$(uv run maverick git-workflow story-base)   # branch new work off this
-PR_TARGET=$(uv run maverick git-workflow pr-target)      # gh pr create --base target
+uv run maverick git-workflow story-base   # prints <story-base>: branch new work off this
+uv run maverick git-workflow pr-target    # prints <pr-target>: gh pr create --base <pr-target>
 ```
+
+Type the printed branches into later commands literally, not through a
+shell variable.
 
 Example layout (trunk-based, story_base = main):
 
@@ -150,7 +153,7 @@ develop (integration — carries -dev between releases)
 ### Rules
 
 - **Never commit directly to the story base or default branch**. All changes reach them via pull request.
-- **All work happens on short-lived branches** created from `$STORY_BASE` and PR'd back to `$PR_TARGET`.
+- **All work happens on short-lived branches** created from `<story-base>` and PR'd back to `<pr-target>`.
 - **One branch per issue/task**. Do not combine unrelated work on a single branch.
 - **Release branches are ephemeral**. Created by the release script, deleted after the release PR merges.
 - **Always pass `--base <pr-target>`** explicitly when creating PRs via `gh pr create` — do not rely on the repository's default branch setting, which may differ from the PR target. Type the branch `maverick git-workflow pr-target` printed, literally: the scope guard asks (and denies in autonomous mode) when `--base` or a merge's pull request is a shell variable.

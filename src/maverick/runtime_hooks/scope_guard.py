@@ -972,17 +972,23 @@ def _expand_nested(
     return out, unparsed
 
 
+def _gh_segments(command: str) -> list[list[str]] | None:
+    """The words of each simple command (nested scripts included), or None."""
+    tokens = _shell_tokens(command)
+    if tokens is None or _unhandled_redirect(tokens):
+        return None
+    segments, unparsed = _expand_nested(_segments(tokens))
+    return None if unparsed else [seg.words for seg in segments]
+
+
 def _gh_verdict(
-    command: str,
-    segments: list[_Segment] | None,
-    cwd: Path,
-    protected: tuple[str, ...],
-    moves_dir: bool = False,
+    command: str, cwd: Path, protected: tuple[str, ...], moves_dir: bool = False
 ) -> Verdict | None:
     """Pull requests opened, retargeted or merged into a protected branch (#187)."""
     try:
-        words = None if segments is None else [seg.words for seg in segments]
-        why = pr_guard.command_reason(command, words, _strip_prefix, cwd, protected, moves_dir)
+        why = pr_guard.command_reason(
+            command, _gh_segments, _strip_prefix, cwd, protected, moves_dir
+        )
     except Exception:
         why = pr_guard.UNREADABLE  # never let this rule fail open
     return Verdict(ASK, why) if why else None
@@ -1021,7 +1027,7 @@ def _shell_verdict(
             verdict = _check_git(tokens, git_cwd or cwd, protected, known_dir=git_cwd is not None)
             if verdict:
                 return verdict
-    verdict = _gh_verdict(command, segments, cwd, protected, moves_dir)
+    verdict = _gh_verdict(command, cwd, protected, moves_dir)
     if verdict:
         return verdict
     for seg in segments:
@@ -1062,7 +1068,7 @@ def _coarse_shell_verdict(
                 return verdict
     if check_gh:
         # Unparseable: no structured gh pass, only the raw-text backstop.
-        verdict = _gh_verdict(command, None, cwd, protected)
+        verdict = _gh_verdict(command, cwd, protected)
         if verdict:
             return verdict
     if writes:
