@@ -55,13 +55,13 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import os
 import re
 import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from maverick.runtime_hooks import pr_guard
 from maverick.runtime_hooks.adapters import ToolCall
 
 # ---------------------------------------------------------------------------
@@ -170,8 +170,8 @@ def _project_config_path(cwd: Path) -> Path:
             candidate = directory / ".maverick" / "config.json"
             if candidate.is_file():
                 return candidate
-    except OSError:
-        pass
+    except (OSError, RuntimeError, ValueError):
+        pass  # e.g. a symlink loop (RuntimeError before Python 3.13): cwd only
     return own
 
 
@@ -561,157 +561,6 @@ def _check_git(
         return Verdict(ASK, f"git {verb} . discards all local modifications")
     if verb == "filter-branch":
         return Verdict(ASK, "git filter-branch rewrites history")
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Pull requests into protected branches (gh)
-# ---------------------------------------------------------------------------
-
-_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-#: ``gh pr merge`` options whose value is the next argument.
-_GH_PR_MERGE_VALUE_FLAGS = (
-    "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
-    "-A", "--author-email", "--match-head-commit",
-)
-
-#: ``gh api`` options whose value is the next argument.
-_GH_API_VALUE_FLAGS = (
-    "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field",
-    "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache",
-    "-p", "--preview",
-)
-
-_GH_API_BODY_FLAGS = ("-f", "--raw-field", "-F", "--field", "--input")
-
-_PULL_MERGE_RE = re.compile(r"(?:^|/)repos/[^/]+/[^/]+/pulls/[^/?]+/merge/?(?:\?.*)?$")
-
-_SHELL_EXPANSION_RE = re.compile(r"[$`]")
-
-
-def _gh_output(cwd: Path, args: list[str], extra_env: dict[str, str]) -> str | None:
-    """Run ``gh <args>`` in *cwd* and return its stripped output.
-
-    The guard's only network call. ``None`` on any failure (no ``gh``,
-    not signed in, network error, timeout, empty output) — callers treat
-    that as an unresolvable base and fail closed.
-    """
-    try:
-        result = subprocess.run(
-            ["gh", *args],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={**os.environ, **extra_env},
-        )
-    except Exception:
-        return None
-    out = result.stdout.strip()
-    return out if result.returncode == 0 and out else None
-
-
-def _gh_invocation(words: list[str]) -> tuple[list[str], dict[str, str]] | None:
-    """If *words* run ``gh``, its arguments and the env assignments before it."""
-    stripped = _strip_prefix(words)
-    if not stripped or Path(stripped[0]).name != "gh":
-        return None
-    prefix = words[: len(words) - len(stripped)]
-    env = dict(w.split("=", 1) for w in prefix if _ASSIGNMENT_RE.match(w))
-    return stripped[1:], env
-
-
-def _gh_api_method(args: list[str]) -> str:
-    """The HTTP method a ``gh api`` call uses (gh's own defaulting rules)."""
-    for i, arg in enumerate(args):
-        if arg in ("-X", "--method") and i + 1 < len(args):
-            return args[i + 1].upper()
-        if arg.startswith("--method="):
-            return arg.split("=", 1)[1].upper()
-        if re.fullmatch(r"-X[A-Za-z]+", arg):
-            return arg[2:].upper()
-    if any(a in _GH_API_BODY_FLAGS or a.startswith(("--raw-field=", "--field=", "--input="))
-           for a in args):
-        return "POST"
-    return "GET"
-
-
-def _protected_base_verdict(
-    action: str, base: str | None, protected: tuple[str, ...]
-) -> Verdict | None:
-    if base is None:
-        return Verdict(
-            ASK,
-            f"cannot resolve the base branch of the pull request {action} acts on, "
-            "so it is treated as a protected branch",
-        )
-    if base in protected:
-        return Verdict(ASK, f"{action} targets protected branch {base!r}")
-    return None
-
-
-def _check_gh(
-    args: list[str],
-    extra_env: dict[str, str],
-    cwd: Path,
-    protected: tuple[str, ...],
-    known_dir: bool = True,
-) -> Verdict | None:
-    """Merging into a protected branch is gated like pushing to it (#187).
-
-    Covers ``gh pr merge``, ``gh api`` writes to ``…/pulls/<n>/merge`` and
-    ``gh pr create`` into a protected base. The base is resolved with one
-    ``gh`` call; when it cannot be (no repository context, a shell
-    expansion, a failed call) the rule fails closed and asks.
-    """
-    if any(_SHELL_EXPANSION_RE.search(v) for v in extra_env.values()):
-        known_dir = False
-    if args[:2] == ["pr", "merge"]:
-        rest = args[2:]
-        if "--disable-auto" in rest:
-            return None
-        selector = (_positionals(rest, takes_value=_GH_PR_MERGE_VALUE_FLAGS) or [None])[0]
-        repo = (_option_value(rest, "-R", "--repo") or [None])[-1]
-        explicit = repo is not None or bool(selector and "://" in selector)
-        base = None
-        if (known_dir or explicit) and not any(
-            _SHELL_EXPANSION_RE.search(a) for a in rest
-        ):
-            query = ["pr", "view", *([selector] if selector else [])]
-            query += ["-R", repo] if repo else []
-            query += ["--json", "baseRefName", "--jq", ".baseRefName"]
-            base = _gh_output(cwd, query, extra_env)
-        return _protected_base_verdict("gh pr merge", base, protected)
-    if args[:2] == ["pr", "create"]:
-        rest = args[2:]
-        bases = _option_value(rest, "-B", "--base")
-        if bases:
-            base = bases[-1]
-            if _SHELL_EXPANSION_RE.search(base):
-                base = None
-        else:
-            # No --base: gh opens the pull request against the default branch.
-            repo = (_option_value(rest, "-R", "--repo") or [None])[-1]
-            base = None
-            if (known_dir or repo) and not (repo and _SHELL_EXPANSION_RE.search(repo)):
-                query = ["repo", "view", *([repo] if repo else [])]
-                query += ["--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
-                base = _gh_output(cwd, query, extra_env)
-        return _protected_base_verdict("gh pr create", base, protected)
-    if args[:1] == ["api"]:
-        rest = args[1:]
-        endpoint = (_positionals(rest, takes_value=_GH_API_VALUE_FLAGS) or [""])[0]
-        if not _PULL_MERGE_RE.search(endpoint) or _gh_api_method(rest) == "GET":
-            return None
-        base = None
-        placeholders = "{" in endpoint
-        if (known_dir or not placeholders) and not _SHELL_EXPANSION_RE.search(endpoint):
-            pull = re.sub(r"/merge/?(?:\?.*)?$", "", endpoint)
-            hostname = _option_value(rest, "--hostname", "--hostname")[-1:]
-            query = ["api", pull, *(["--hostname", *hostname] if hostname else [])]
-            base = _gh_output(cwd, [*query, "--jq", ".base.ref"], extra_env)
-        return _protected_base_verdict("gh api …/merge", base, protected)
     return None
 
 
@@ -1123,6 +972,17 @@ def _expand_nested(
     return out, unparsed
 
 
+def _gh_verdict(
+    words: list[str], cwd: Path, protected: tuple[str, ...], known_dir: bool
+) -> Verdict | None:
+    """Pull requests opened, retargeted or merged into a protected branch (#187)."""
+    try:
+        why = pr_guard.reason(words, _strip_prefix(words), cwd, protected, known_dir)
+    except Exception:
+        why = pr_guard.UNREADABLE  # never let this rule fail open
+    return Verdict(ASK, why) if why else None
+
+
 def _shell_verdict(
     segments: list[_Segment], cwd: Path, protected: tuple[str, ...]
 ) -> Verdict | None:
@@ -1157,11 +1017,9 @@ def _shell_verdict(
             if verdict:
                 return verdict
     for seg in segments:
-        gh = _gh_invocation(seg.words)
-        if gh is not None:
-            verdict = _check_gh(*gh, cwd, protected, known_dir=not moves_dir)
-            if verdict:
-                return verdict
+        verdict = _gh_verdict(seg.words, cwd, protected, known_dir=not moves_dir)
+        if verdict:
+            return verdict
     for seg in segments:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
@@ -1199,9 +1057,8 @@ def _coarse_shell_verdict(
             verdict = _check_git(tokens, cwd, protected)
             if verdict:
                 return verdict
-        gh = _gh_invocation(sub.split()) if check_gh else None
-        if gh is not None:
-            verdict = _check_gh(*gh, cwd, protected, known_dir=not moves_dir)
+        if check_gh:
+            verdict = _gh_verdict(sub.split(), cwd, protected, known_dir=not moves_dir)
             if verdict:
                 return verdict
     if writes:

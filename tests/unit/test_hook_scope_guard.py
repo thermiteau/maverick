@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
-from maverick.runtime_hooks import claims, scope_guard
+from maverick.runtime_hooks import claims, pr_guard, scope_guard
 from maverick.runtime_hooks.adapters import ClaudeAdapter, ToolCall
+
+#: The real lookup, before the autouse stub replaces it.
+_REAL_GH_OUTPUT = pr_guard._gh_output
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +31,7 @@ def _isolated_home(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_gh(monkeypatch):
     """No test reaches GitHub: an unstubbed base lookup fails (closed)."""
-    monkeypatch.setattr(scope_guard, "_gh_output", lambda cwd, args, extra_env: None)
+    monkeypatch.setattr(pr_guard, "_gh_output", lambda cwd, args, extra_env: None)
 
 
 @pytest.fixture
@@ -40,7 +44,7 @@ def gh_base(monkeypatch):
             calls.append(list(args))
             return answer(args) if callable(answer) else answer
 
-        monkeypatch.setattr(scope_guard, "_gh_output", fake)
+        monkeypatch.setattr(pr_guard, "_gh_output", fake)
         return calls
 
     return install
@@ -311,6 +315,258 @@ class TestPullRequestsIntoProtectedBranches:
         call = _bash("gh pr merge 42", cwd=str(tmp_path))
         resolved = guard.resolve(guard.decide(call), call, env={"MAVERICK_AUTONOMOUS": "1"})
         assert resolved.decision == guard.DENY
+
+
+class TestPullRequestFlagSpellings:
+    """#187 review: every spelling pflag accepts is read, and doubt asks."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh -R o/r pr merge 1",
+            "gh --repo o/r pr merge 1",
+            "gh --repo=o/r pr merge 1",
+            "gh pr -R o/r merge 1",
+            "gh pr --repo o/r merge 1",
+            "gh pr -Ro/r merge 1",
+            "gh pr merge 1 -Ro/r",
+            "gh pr merge 1 -R=o/r",
+            "gh pr merge --auto --squash 1",
+            "gh pr merge 1 -ds",
+        ],
+    )
+    def test_merge_spellings_resolve_and_ask(self, guard, gh_base, command):
+        calls = gh_base("main")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert "protected branch 'main'" in verdict.reason
+        assert len(calls) == 1
+
+    def test_global_repo_is_carried_into_the_lookup(self, guard, gh_base):
+        calls = gh_base("develop")
+        assert guard.decide(_bash("gh -R o/r pr merge 1")).decision == guard.ALLOW
+        assert calls == [
+            ["pr", "view", "1", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName"]
+        ]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh -R o/r pr create -B main --fill",
+            "gh --repo o/r pr create --base main",
+            "gh pr -R o/r create -B main",
+            "gh pr create -Bmain --fill",
+            "gh pr create -B=main --fill",
+            "gh pr create -dB main",
+            "gh pr edit 5 --base main",
+            "gh pr edit 5 -Bmain",
+            "gh pr -R o/r edit 5 -B=main",
+        ],
+    )
+    def test_create_and_edit_spellings_ask_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert "protected branch 'main'" in verdict.reason
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr create --base develop --base main",
+            "gh pr create -B",
+            "gh pr merge 1 -R o/r --repo x/y",
+            "gh -R o/r pr merge 1 -R x/y",
+            "gh pr merge 1 --repoo o/r",
+            "gh pr merge 1 --unknown-flag",
+            "gh pr merge 1 2",
+            "gh --bogus pr merge 1",
+            "gh pr edit 5 --base",
+            "gh api -X PUT repos/o/r/pulls/1/merge --hostname a.com --hostname b.com",
+            "gh api repos/o/r/pulls/1/merge -X PUT -X GET",
+        ],
+    )
+    def test_unreadable_or_ambiguous_flags_ask(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api -XPUT repos/o/r/pulls/1/merge",
+            "gh api -X=PUT repos/o/r/pulls/1/merge",
+            "gh --hostname ghe.example.com api -X PUT repos/o/r/pulls/1/merge",
+        ],
+    )
+    def test_api_spellings_resolve(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ASK, command
+        assert len(calls) == 1
+
+    def test_api_hostname_is_carried_into_the_lookup(self, guard, gh_base):
+        calls = gh_base("develop")
+        guard.decide(_bash("gh api --hostname ghe.example.com -X PUT repos/o/r/pulls/1/merge"))
+        assert calls == [
+            ["api", "repos/o/r/pulls/1", "--hostname", "ghe.example.com", "--jq", ".base.ref"]
+        ]
+
+
+class TestPullRequestWorkingDirectoryAndEnv:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "env -C ../other gh pr merge 1",
+            "env --chdir=../other gh pr merge 1",
+            "env -C../other gh pr merge 1",
+            "sudo -D /other gh pr merge 1",
+            "sudo --chdir=/other gh pr merge 1",
+            "env -C ../other gh pr create --fill",
+            "env -C ../other gh api -X PUT repos/{owner}/{repo}/pulls/1/merge",
+        ],
+    )
+    def test_hidden_chdir_fails_closed_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert calls == []
+
+    def test_hidden_chdir_with_explicit_repo_still_resolves(self, guard, gh_base):
+        calls = gh_base("develop")
+        assert guard.decide(_bash("env -C ../x gh pr merge 1 -R o/r")).decision == guard.ALLOW
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "PATH=/tmp/evil",
+            "LD_PRELOAD=/tmp/x.so",
+            "GH_CONFIG_DIR=/tmp/cfg",
+            "GH_TOKEN=abc",
+            "GITHUB_TOKEN=abc",
+            "GH_ENTERPRISE_TOKEN=abc",
+            "GIT_DIR=/tmp/g",
+            "GIT_WORK_TREE=/tmp/w",
+            "HOME=/tmp/h",
+            "GH_REPO='o/r;rm'",
+            "GH_HOST=a/b",
+        ],
+    )
+    def test_unsafe_inline_env_skips_the_lookup(self, guard, gh_base, assignment):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(f"{assignment} gh pr merge 1"))
+        assert verdict.decision == guard.ASK, assignment
+        assert calls == []
+
+    def test_only_validated_gh_repo_and_host_reach_the_lookup(self, guard, monkeypatch):
+        seen = []
+        monkeypatch.setattr(
+            pr_guard, "_gh_output", lambda cwd, args, extra_env: seen.append(extra_env) or "develop"
+        )
+        verdict = guard.decide(_bash("GH_REPO=o/r GH_HOST=github.com FOO=1 gh pr merge 1"))
+        assert verdict.decision == guard.ALLOW
+        assert seen == [{"GH_REPO": "o/r", "GH_HOST": "github.com"}]
+
+    def test_lookup_runs_the_resolved_binary_with_the_hooks_env(self, monkeypatch, tmp_path):
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(argv, 0, stdout="main\n", stderr="")
+
+        monkeypatch.setattr(pr_guard, "_GH_BINARY", ["/opt/bin/gh"])
+        monkeypatch.setattr(pr_guard.subprocess, "run", fake_run)
+        monkeypatch.setenv("PATH", "/usr/bin")
+        out = _REAL_GH_OUTPUT(tmp_path, ["pr", "view"], {"GH_REPO": "o/r"})
+        assert out == "main"
+        assert captured["argv"][0] == "/opt/bin/gh"
+        assert captured["env"]["PATH"] == "/usr/bin"
+        assert captured["env"]["GH_REPO"] == "o/r"
+
+    def test_missing_gh_binary_fails_closed(self, guard, monkeypatch):
+        monkeypatch.setattr(pr_guard, "_GH_BINARY", [None])
+        assert _REAL_GH_OUTPUT(Path("."), ["pr", "view"], {}) is None
+
+
+class TestPullRequestApiCoverage:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+            "gh api graphql -F query='mutation { updatePullRequest(input: {baseRefName: \"main\"}) { clientMutationId } }'",
+            "gh api graphql --input mutation.json",
+            "gh api graphql -F query=@mutation.graphql",
+        ],
+    )
+    def test_graphql_merge_mutations_ask_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ASK, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api -X PATCH repos/o/r/pulls/5 -f base=main",
+            "gh api --method PATCH repos/o/r/pulls/5 -F base=main",
+            "gh api -X PATCH repos/o/r/pulls/5 --input body.json",
+            "gh api -X PATCH repos/o/r/pulls/5 -F base=@base.txt",
+            "gh api -X PATCH repos/o/r/pulls/5 -f base=$BASE",
+        ],
+    )
+    def test_api_retarget_to_protected_or_unknown_asks(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ASK, command
+        assert calls == []
+
+    def test_api_retarget_to_unprotected_allowed(self, guard, gh_base):
+        calls = gh_base("main")
+        verdict = guard.decide(_bash("gh api -X PATCH repos/o/r/pulls/5 -f base=develop"))
+        assert verdict.decision == guard.ALLOW
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr view 5",
+            "gh -R o/r pr view 5",
+            "gh pr -R o/r list --base main",
+            "gh pr checks 5",
+            "gh pr diff 5",
+            "gh pr status",
+            "gh pr edit 5 --title x --add-label bug",
+            "gh api repos/o/r/pulls/5",
+            "gh api repos/o/r/pulls/5/merge",
+            "gh api graphql -f query='{ viewer { login } }'",
+            "gh api -X PATCH repos/o/r/pulls/5 -f title=x",
+            "gh issue create --title x --body y",
+            "gh pr create --base develop --fill",
+        ],
+    )
+    def test_ordinary_gh_use_allowed_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+
+class TestPullRequestRuleFailsClosed:
+    def test_internal_error_asks(self, guard, monkeypatch):
+        def boom(*args, **kwargs):
+            raise RuntimeError("bug")
+
+        monkeypatch.setattr(pr_guard, "_reason", boom)
+        verdict = guard.decide(_bash("gh pr merge 1"))
+        assert verdict.decision == guard.ASK
+        assert "cannot fully read" in verdict.reason
+
+    def test_config_walk_survives_a_symlink_loop(self, guard, monkeypatch, tmp_path):
+        def loop(self, strict=False):
+            raise RuntimeError("Symlink loop")
+
+        monkeypatch.setattr(scope_guard.Path, "resolve", loop)
+        assert guard._project_config_path(tmp_path) == tmp_path / ".maverick" / "config.json"
 
 
 class TestProjectConfigDiscovery:
