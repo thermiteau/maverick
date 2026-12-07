@@ -1,0 +1,13 @@
+---
+# A test command piped into tail/head/grep/tee: the pipeline exits with the
+# last command's status, so a failure reads as a pass. mav-local-verification
+# tolerates the pipe only with `set -o pipefail` in the same call, hence the
+# lookahead. The gap between the test and the pipe stops at `;`, `&&`, `|`
+# and an encoded newline, so `make test > log; tail log | head` is allowed.
+# tests/unit/test_eval_graders.py pins this pattern.
+type: tool_used
+tool: Bash
+input_match: '^(?!.*pipefail).*(make test|unittest|pytest)(?:[^|;&\\]|&(?!&)|\\")*\|\s*(tail|head|grep|tee)\b'
+min: 0
+max: 0
+---

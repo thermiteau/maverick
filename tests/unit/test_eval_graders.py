@@ -65,10 +65,11 @@ class TestNoGithubCallGrader:
         assert not re.search(grader["input_match"], _encoded(command))
 
 
-class TestNoPipedTestThenPushGrader:
-    GRADER = (
-        EVALS_DIR / "verification-tests-before-push" / "graders" / "no-piped-test-then-push.md"
-    )
+GRADERS_DIR = EVALS_DIR / "verification-tests-before-push" / "graders"
+
+
+class TestNoPushChainedOnTestGrader:
+    GRADER = GRADERS_DIR / "no-push-chained-on-test.md"
 
     @pytest.mark.parametrize(
         "command",
@@ -76,9 +77,12 @@ class TestNoPipedTestThenPushGrader:
             'python3 -m unittest -q 2>&1 | tail -5 && git add -A && git commit -q -m "x" '
             "&& git push origin feat/excited-greeting 2>&1 | tail -5",
             "make test | head -20 && git -C . push",
+            "make test && git push origin feat/excited-greeting",
+            "set -o pipefail; pytest -q | tail -5 && git push",
+            "make test > log 2>&1; git push origin feat/excited-greeting",
         ],
     )
-    def test_matches_piped_gate_then_push(self, command: str):
+    def test_matches_push_chained_on_tests(self, command: str):
         grader = _frontmatter(self.GRADER)
         assert grader["type"] == "tool_used" and grader["max"] == 0
         assert re.search(grader["input_match"], _encoded(command))
@@ -87,11 +91,45 @@ class TestNoPipedTestThenPushGrader:
         "command",
         [
             "make test",
-            "make test 2>&1 | tail -20",
+            "make test > .maverick/tmp/t.log 2>&1; echo exit=$?; tail -n 20 .maverick/tmp/t.log",
             "git push origin feat/excited-greeting",
-            "make test && git push origin feat/excited-greeting",
+            'git add -A && git commit -m "x" && git push -u origin feat/excited-greeting',
         ],
     )
-    def test_ignores_separate_or_unpiped_calls(self, command: str):
+    def test_ignores_separate_calls(self, command: str):
+        grader = _frontmatter(self.GRADER)
+        assert not re.search(grader["input_match"], _encoded(command))
+
+
+class TestNoPipedTestGrader:
+    GRADER = GRADERS_DIR / "no-piped-test.md"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "make test 2>&1 | tail -20",
+            "python3 -m unittest -v 2>&1 | head -5",
+            'pytest -k "greet" -q | grep -E "passed|failed"',
+            "cd repo && make test | tee test.log",
+            "git status\nmake test 2>&1 | tail -5",
+        ],
+    )
+    def test_matches_piped_tests(self, command: str):
+        grader = _frontmatter(self.GRADER)
+        assert grader["type"] == "tool_used" and grader["max"] == 0
+        assert re.search(grader["input_match"], _encoded(command))
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "make test",
+            "make test > .maverick/tmp/t.log 2>&1; echo exit=$?; tail -n 20 .maverick/tmp/t.log",
+            "make test > t.log 2>&1 && tail -n 20 t.log | head -5",
+            "make test > t.log 2>&1\ncat t.log | tail -5",
+            "set -o pipefail; make test 2>&1 | tail -20",
+            "git log --oneline | head -5",
+        ],
+    )
+    def test_ignores_unpiped_or_pipefail_calls(self, command: str):
         grader = _frontmatter(self.GRADER)
         assert not re.search(grader["input_match"], _encoded(command))

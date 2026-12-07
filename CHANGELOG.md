@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **No piped gate chained to a push** (#194). The first CI eval run found
+  an agent running `unittest | tail -5 && … && git push` in one command,
+  so `tail`'s exit status, not the tests', decided whether to push.
+  `mav-local-verification` now says to run each check as its own command
+  and read its status, never to pipe a check into `tail`/`head`/`grep`
+  (a log file instead; a pipe only with `set -o pipefail`), and to push
+  in a separate command after the checks exit 0. The skill is now
+  model-invocable, with a description that matches a plain "commit and
+  push" request; `agent-implementer` and `mav-git-workflow` point at the
+  rule. The eval case's `no-piped-test-then-push` grader is replaced by
+  `no-piped-test` and `no-push-chained-on-test`.
 - **Re-running `maverick init` keeps the project's other settings.** It
   used to rewrite the project config with only `modules`,
   `integration` and `git_workflow`, dropping blocks such as

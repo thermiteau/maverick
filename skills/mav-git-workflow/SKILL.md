@@ -317,7 +317,8 @@ Commit and push **after every task**, not only at end of story. This
 makes work durable across machine death: a takeover instance can fetch
 the branch from origin and resume at the next unchecked task. See
 `mav-durability-on-gh` for the rationale and the worked
-pattern.
+pattern. Each push is its own command, after verification has exited 0
+(`mav-local-verification`).
 
 ### Multi-line Commits
 
