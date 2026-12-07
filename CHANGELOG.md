@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The issue planner and analyst can write the body they post** (#191).
+  Both were `read_only`, which denies the Write tool, yet their templates
+  (and the `mav-github-issue-workflow` skill preloaded into them) tell them
+  to write the tasks or design body to `.maverick/tmp/` and post it with
+  `--body-file`; a stdin heredoc is no substitute, because worktree-isolated
+  agents have long heredocs refused. A new `AgentConfig.writable_paths`
+  keeps an agent read-only but lets it create files under the listed globs:
+  on Claude Code it keeps Write and still denies Edit and NotebookEdit; on
+  Kiro it keeps the write tool and the `fs_write` deny rule excludes those
+  globs. Both agents now list `.maverick/tmp/*`, and their templates confine
+  Write to that one body file. A registry test fails when any agent's
+  prompt, or a skill preloaded into it, tells it to use a tool its
+  frontmatter denies.
+
 ## [5.4.0] - 2026-12-07
 
 ### Changed

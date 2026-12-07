@@ -13,8 +13,11 @@ CONFIG = AgentConfig(
         " Dispatched by do-issue-solo and do-issue-guided as a subagent so that"
         " codebase exploration does not consume the caller's context window."
     ),
-    # Prose already says "do not modify source code" — enforce it.
+    # Prose already says "do not modify source code" — enforce it. It may
+    # create only the artefact body it posts (#191): .maverick/tmp/ is where
+    # `maverick issue comment post` deletes posted bodies from.
     read_only=True,
+    writable_paths=[".maverick/tmp/*"],
     skills=[
         MAV_GITHUB_ISSUE_WORKFLOW,
         MAV_CREATE_SOLUTION_DESIGN,
