@@ -75,8 +75,9 @@ Generic rules produce false positives in some codebases. These keys in
 `.maverick/config.json` → `scope_guards` narrow them without turning them
 off. The auth-scan keys are read only from the PR's base branch on GitHub,
 never the working tree, so only reviewed, merged config can loosen the gate.
-There is no per-project exemption from the infrastructure rule yet: it needs a
-config source the agent cannot forge, which local git refs are not. The scope guard asks before any edit to `.maverick/config.json` (and denies it in autonomous runs, even with an `infra` grant), so an agent cannot widen its own limits:
+The one per-project relaxation of the infrastructure rule, `autonomous_infra`,
+is read from the working tree like the other scope-guard keys: the guard
+protects against accidents, not a deliberate bypass. The scope guard asks before any edit to `.maverick/config.json` (and denies it in autonomous runs, even with an `infra` grant), so an agent cannot widen its own limits:
 
 | Key | Effect |
 | --- | --- |
@@ -86,6 +87,7 @@ config source the agent cannot forge, which local git refs are not. The scope gu
 | `auth_paths_exclude_paths` | Globs for single files or directories whose auth-token match is unrelated to access control, when the token itself also names real auth code. For example `["iac/src/lib/permissions-policy.ts"]` for the HTTP `Permissions-Policy` header, while `src/permissions/` stays gated. |
 | `auth_scan` | `"advisory"` reports auth-path hits without gating, but only when the independent security reviewer returned PASS on the same diff (`maverick pr auth-scan --security-verdict PASS`). CI workflow definitions always gate. |
 | `protected_branches`, `production_patterns` | As before: branches no commit or push may target, and production markers that are denied in every mode. |
+| `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing jobs and a few harmless keys; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
 
 The auth scan already treats as test code any code file (by extension, so
 not `.json` or `.yml`) under a `tests/`, `test/`, `__tests__/` or
@@ -142,6 +144,66 @@ config, and the change to `.maverick/config.json` holds the PR for a human.
   "scope_guards": {
     "test_paths": ["saas/app/playwright/**"],
     "auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"]
+  }
+}
+```
+
+#### Autonomous workflow edits
+
+Story agents often need a small CI change, such as a check step beside an
+existing one. With `"autonomous_infra": ["workflow-steps"]` the scope guard
+compares the workflow file before and after an `Edit` or `Write`, as parsed
+YAML, and allows the call when only these parts differ:
+
+- `run:` steps inside existing jobs: added, removed, reordered or edited
+  (`name`, `id`, `if`, `run`, `shell`, `working-directory`, `env`,
+  `continue-on-error`, `timeout-minutes`). A run step's `if` may change
+  because its script may be rewritten anyway.
+- A job's `name`, `needs`, `timeout-minutes` and `continue-on-error`, and the
+  workflow's `name` and `run-name`.
+
+With `"workflow-path-filters"`, changes confined to `on.<event>.paths` and
+`on.<event>.paths-ignore` are allowed too; adding or removing an event, or
+changing `branches`, `types` or anything else under `on:`, is not. The two
+values are independent; list both to allow both.
+
+Every other change keeps today's ask (a denial in autonomous runs), and the
+reason names the part that changed: the triggers; top-level `permissions`,
+`env`, `defaults`, `concurrency` or any other top-level key; a job's
+`permissions`, `if`, `runs-on`, `environment`, `container`, `services`,
+`env`, `strategy`, or a reusable workflow's `uses`, `with` and `secrets`;
+any `uses:` step, which must stay exactly as it was and in the same order,
+with no new one added (a new action is a new supply-chain dependency);
+adding or removing a job; a new mention of `secrets`, `github.token` or
+`GITHUB_TOKEN` in a job (counted, so a second use of an existing secret
+asks); and a new `${{ }}` expression reading `github.event` or
+`github.head_ref` inside a `run:` script (script injection).
+
+The check fails closed. It asks for a new workflow file (it introduces
+triggers and permissions by definition), a path outside the repository's
+own `.github/workflows/` (a symlink, a `..` path resolving elsewhere, a
+subdirectory, or a lookalike such as `docs/.github/workflows/`, which the
+guard still treats as infrastructure), an `old_string` that is missing or
+matches more than once without `replace_all`, YAML that does not parse or
+uses anchors, aliases, merge keys, tags, duplicate keys or several
+documents, a document that is not a mapping, and a file over 256 KiB before
+or after the edit. Keys are compared as written, so the bare key `on`
+(which YAML 1.1 reads as `true`) and a quoted `"on"` are the same key.
+
+Not covered, and still asking as before: shell writes onto workflow files
+(`sed -i`, `cp`, `tee`, redirection), deleting a workflow, every other
+infrastructure path (`Dockerfile`, `.github/dependabot.yml`,
+`.github/actions/`), `NotebookEdit`, and Kiro's write tools, which do not
+carry the edit's content to the hook. Projects set up by `maverick init`
+also carry `Edit(.github/workflows/**)` and `Write(.github/workflows/**)`
+deny rules in `.claude/settings.json`, which apply before any hook: remove
+them to use this setting. The PR auth-scan is unchanged: any PR that
+touches `.github/workflows/` still needs a human merge.
+
+```json
+{
+  "scope_guards": {
+    "autonomous_infra": ["workflow-steps", "workflow-path-filters"]
   }
 }
 ```

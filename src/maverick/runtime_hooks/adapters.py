@@ -52,6 +52,11 @@ class ToolCall:
     #: subagent cannot be relied on to surface a consent prompt, so the
     #: scope guard treats its calls as autonomous (#167).
     subagent: bool = False
+    #: write: an Edit's replacements as ``(old, new, replace_all)``; None
+    #: for any other write. Read only by the workflow-edit check (#169).
+    edits: tuple[tuple[str, str, bool], ...] | None = None
+    #: write: a Write's whole new content; None for any other write.
+    content: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,7 +143,14 @@ class ClaudeAdapter:
             return ToolCall("shell", cwd, command=str(tool_input.get("command") or ""))
         if name in ("Edit", "Write", "NotebookEdit"):
             path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
-            return ToolCall("write", cwd, path=str(path))
+            edits = None
+            content = None
+            old, new = tool_input.get("old_string"), tool_input.get("new_string")
+            if name == "Edit" and isinstance(old, str) and isinstance(new, str):
+                edits = ((old, new, tool_input.get("replace_all") is True),)
+            if name == "Write" and isinstance(tool_input.get("content"), str):
+                content = tool_input["content"]
+            return ToolCall("write", cwd, path=str(path), edits=edits, content=content)
         if name == "WebFetch":
             return ToolCall("fetch", cwd, url=str(tool_input.get("url") or ""))
         if name == "Skill":

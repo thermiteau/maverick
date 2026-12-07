@@ -72,7 +72,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from maverick.runtime_hooks import pr_guard, shell_shape
+from maverick.runtime_hooks import pr_guard, shell_shape, workflow_edit
 from maverick.runtime_hooks.adapters import ToolCall
 from maverick.runtime_hooks.shell_shape import command_name
 
@@ -896,10 +896,13 @@ def decide(call: ToolCall) -> Verdict:
         if _is_guard_config(path):
             return Verdict(ASK, _GUARD_CONFIG_ASK)
         if _is_infra_path(path):
+            allowed, why = workflow_edit.judge(call, guards)  # #169
+            if allowed:
+                return Verdict(ALLOW, why)
             return Verdict(
                 ASK,
                 f"{path} is infrastructure (CI/CD, containers, IaC) — "
-                f"explicit authorization required. {INFRA_COVERAGE}",
+                f"explicit authorization required. {why + ' ' if why else ''}{INFRA_COVERAGE}",
             )
         return _ALLOW
 
