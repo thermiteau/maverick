@@ -182,6 +182,7 @@ def _coord_authorize(args: argparse.Namespace) -> int:
 
 def _coord_authorize_batch(args: argparse.Namespace, scope: str) -> int:
     try:
+        ab.validate_repo(args.repo)
         issues = ab.parse_issue_list(args.issues or [])
         if args.label or args.milestone:
             issues += ab.select_open_issues(
@@ -195,6 +196,10 @@ def _coord_authorize_batch(args: argparse.Namespace, scope: str) -> int:
         _json_print(report)
     else:
         _print_authorize_table(report)
+    verified = [r for r in report["results"] if r["status"] == ab.VERIFIED]
+    if verified and not report["grants_written"]:
+        reasons = sorted({r["reason"] for r in verified})
+        print(f"no grant written: {'; '.join(reasons)}", file=sys.stderr)
     return _BATCH_EXIT[report["outcome"]]
 
 
@@ -851,7 +856,7 @@ def build_subparsers(subparsers: argparse._SubParsersAction) -> None:
             "a usage error or invalid request."
         ),
     )
-    p.add_argument("repo")
+    p.add_argument("repo", help="owner/name; set GH_HOST for another host, as for gh")
     p.add_argument(
         "targets",
         nargs="+",

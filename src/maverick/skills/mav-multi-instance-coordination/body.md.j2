@@ -165,15 +165,24 @@ Each issue is verified exactly as the single form verifies it: the
 body line. Neither form identifies its caller; the rule is that a grant
 requires that authorization on the GitHub issue, which only a person
 adds. The batch never grants what the single form would refuse, and the
-coordinator's own checkout gains no scope. Run it from a checkout of
-`<repo>`: grants are written only when the checkout's `origin` is
-`<repo>`; otherwise every authorized issue is reported `verified` with
-the reason "this checkout is not `<repo>`".
+coordinator's own checkout gains no scope.
+
+`<repo>` is `owner/name`; a host or URL is refused as an invalid
+request. For a host other than `github.com`, set `GH_HOST` as for `gh`.
+Run the batch from a checkout of `<repo>`: grants are written only when
+the checkout's `origin` remote (or, failing that, the URL `gh repo view`
+reports) is `<repo>` on that same host (`GH_HOST`, else `github.com`).
+Otherwise, or when the checkout's repository cannot be determined, every
+authorized issue is reported `verified` with the reason, nothing is
+written, and one line on stderr says `no grant written: <reason>`. The
+`--json` report carries a top-level `grants_written` count: check it
+when the grants themselves matter, because the exit code counts
+`verified` as success.
 
 | Status | Meaning |
 | --- | --- |
 | `granted` | Authorized on the issue; the grant was written into that issue's own story worktree (`.maverick/worktrees/`, branch naming the issue). |
-| `verified` | Authorized, but nothing was written: no single story worktree exists yet, or the checkout is not `<repo>`. The story agent records the grant in its worktree with the single form when it starts. |
+| `verified` | Authorized, but nothing was written: no single story worktree exists yet, or the checkout is not `<repo>` on the expected host. The story agent records the grant in its worktree with the single form when it starts. |
 | `not_authorized` | The issue lacks the label and the body line. Do not hand it to a story agent as infrastructure work: ask a human to authorize it, or park it. |
 | `error` | GitHub could not be read for that issue; retry it on its own. |
 

@@ -12,6 +12,7 @@ import pytest
 from maverick import authorize_batch, coord_cli, coordinator, worktree
 
 AUTH_REL = Path(".maverick/session-auth.json")
+REAL_CHECKOUT_REPO = authorize_batch.checkout_repo
 
 
 def _parse(*argv: str) -> argparse.Namespace:
@@ -76,7 +77,8 @@ def project(tmp_path, monkeypatch):
         worktree.Worktree(path=trees[900], branch="feat/900-unrelated", head="d"),
     ]
     monkeypatch.setattr(worktree, "list_worktrees", lambda: listing)
-    monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "o/r")
+    monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: ("github.com", "o/r"))
+    monkeypatch.delenv("GH_HOST", raising=False)
     return trees
 
 
@@ -267,7 +269,8 @@ class TestJsonShape:
             _parse("o/r", "--issues", "791,814", "infra", "--json")
         )
         report = json.loads(capsys.readouterr().out)
-        assert set(report) == {"repo", "scope", "outcome", "results"}
+        assert set(report) == {"repo", "scope", "outcome", "grants_written", "results"}
+        assert report["grants_written"] == 1
         assert report["repo"] == "o/r"
         assert report["scope"] == "infra"
         granted, refused = report["results"]
@@ -354,49 +357,83 @@ class TestSingleFormUnchanged:
 
 class TestCheckoutRepository:
     """Worktrees are matched by issue number, so a grant is written only when
-    the checkout is the repository the issues were verified in."""
+    the checkout is the repository the issues were verified in, on the host
+    gh queries for a bare owner/name."""
 
     def test_matching_repository_case_insensitive_writes(
-        self, project, github, monkeypatch
+        self, project, github, monkeypatch, capsys
     ):
         github({791: LABELLED})
-        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "O/R")
+        monkeypatch.setattr(
+            authorize_batch, "checkout_repo", lambda: ("github.com", "O/R")
+        )
         rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
         assert rc == 0
         assert _grant(project[791])["issue"] == 791
+        assert "no grant written" not in capsys.readouterr().err
 
-    @pytest.mark.parametrize("here", ["other/repo", None])
+    @pytest.mark.parametrize(
+        ("here", "gh_host", "reason"),
+        [
+            (("github.com", "other/repo"), None, "this checkout is not o/r"),
+            (("ghe.corp", "o/r"), None, "this checkout is on ghe.corp, not github.com"),
+            (("github.com", "o/r"), "ghe.corp", "this checkout is on github.com, not ghe.corp"),
+            (None, None, "could not determine this checkout's repository"),
+        ],
+    )
     def test_other_or_unknown_repository_writes_nothing(
-        self, project, github, monkeypatch, capsys, here
+        self, project, github, monkeypatch, capsys, here, gh_host, reason
     ):
         fake = github({791: LABELLED, 808: UNAUTHORIZED})
         monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: here)
+        if gh_host:
+            monkeypatch.setenv("GH_HOST", gh_host)
         rc = coord_cli._coord_authorize(
             _parse("o/r", "--issues", "791,808", "infra", "--json")
         )
         assert rc == 3
-        results = json.loads(capsys.readouterr().out)["results"]
-        assert results[0] == {
+        captured = capsys.readouterr()
+        report = json.loads(captured.out)
+        assert report["grants_written"] == 0
+        assert report["results"][0] == {
             "issue": 791,
             "status": "verified",
             "worktree": None,
-            "reason": "this checkout is not o/r",
+            "reason": reason,
         }
-        assert results[1]["status"] == "not_authorized"
+        assert report["results"][1]["status"] == "not_authorized"
+        assert f"no grant written: {reason}" in captured.err
         assert not (project[791] / AUTH_REL).exists()
         assert fake.mirrored == [(791, ["infra"])]
 
+    def test_matching_gh_host_writes(self, project, github, monkeypatch):
+        github({791: LABELLED})
+        monkeypatch.setenv("GH_HOST", "GHE.corp")
+        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: ("ghe.corp", "o/r"))
+        assert coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra")) == 0
+        assert _grant(project[791])["issue"] == 791
+
     @pytest.mark.parametrize(
-        "url",
+        "repo", ["ghe.corp/o/r", "https://github.com/o/r", "o", "o/r/", "o r/x"]
+    )
+    def test_repo_must_be_owner_name(self, project, github, capsys, repo):
+        fake = github({791: LABELLED})
+        rc = coord_cli._coord_authorize(_parse(repo, "--issues", "791", "infra"))
+        assert rc == 2
+        assert "<repo> must be owner/name" in capsys.readouterr().err
+        assert fake.calls == {}
+
+    @pytest.mark.parametrize(
+        ("url", "host"),
         [
-            "git@github.com:Owner/Name.git\n",
-            "ssh://git@github.com/Owner/Name.git",
-            "https://github.com/Owner/Name",
-            "https://github.com/Owner/Name.git/",
-            "https://token@github.com/Owner/Name.git",
+            ("git@github.com:Owner/Name.git\n", "github.com"),
+            ("ssh://git@GitHub.com:22/Owner/Name.git", "github.com"),
+            ("https://github.com/Owner/Name", "github.com"),
+            ("https://github.com/Owner/Name.git/", "github.com"),
+            ("https://user:s3cret@ghe.corp/Owner/Name.git", "ghe.corp"),
         ],
     )
-    def test_remote_url_forms(self, monkeypatch, url):
+    def test_remote_url_forms(self, monkeypatch, url, host):
         def fake_run(cmd, **kwargs):
             assert cmd == ["git", "remote", "get-url", "origin"]
             return subprocess.CompletedProcess(cmd, 0, stdout=url)
@@ -405,17 +442,37 @@ class TestCheckoutRepository:
         monkeypatch.setattr(
             coordinator, "_gh", lambda *a, **k: pytest.fail("no gh fallback")
         )
-        assert authorize_batch.checkout_repo() == "Owner/Name"
+        assert authorize_batch.checkout_repo() == (host, "Owner/Name")
 
-    def test_falls_back_to_gh_without_origin(self, monkeypatch):
+    def test_credentials_never_reach_the_reason(self, project, github, monkeypatch, capsys):
+        github({791: LABELLED})
+        monkeypatch.setattr(authorize_batch, "checkout_repo", REAL_CHECKOUT_REPO)
+        monkeypatch.setattr(
+            authorize_batch.subprocess,
+            "run",
+            lambda cmd, **k: subprocess.CompletedProcess(
+                cmd, 0, stdout="https://user:s3cret@ghe.corp/o/r.git"
+            ),
+        )
+        coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra", "--json"))
+        captured = capsys.readouterr()
+        assert "s3cret" not in captured.out + captured.err
+        assert "ghe.corp" in captured.err
+
+    def test_falls_back_to_gh_url_without_origin(self, monkeypatch):
         def no_origin(cmd, **kwargs):
             raise subprocess.CalledProcessError(2, cmd)
 
+        seen = []
+
+        def fake_gh(*args, **kwargs):
+            seen.append(args)
+            return json.dumps({"url": "https://ghe.corp/o/r"})
+
         monkeypatch.setattr(authorize_batch.subprocess, "run", no_origin)
-        monkeypatch.setattr(
-            coordinator, "_gh", lambda *a, **k: json.dumps({"nameWithOwner": "o/r"})
-        )
-        assert authorize_batch.checkout_repo() == "o/r"
+        monkeypatch.setattr(coordinator, "_gh", fake_gh)
+        assert authorize_batch.checkout_repo() == ("ghe.corp", "o/r")
+        assert seen == [("repo", "view", "--json", "url")]
 
     def test_undeterminable_is_none(self, monkeypatch):
         monkeypatch.setattr(
@@ -430,6 +487,15 @@ class TestCheckoutRepository:
         monkeypatch.setattr(coordinator, "_gh", gh_fails)
         assert authorize_batch.checkout_repo() is None
 
+    def test_gh_url_without_host_is_undeterminable(self, monkeypatch):
+        monkeypatch.setattr(
+            authorize_batch.subprocess,
+            "run",
+            lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, stdout="../x\n"),
+        )
+        monkeypatch.setattr(coordinator, "_gh", lambda *a, **k: json.dumps({"url": ""}))
+        assert authorize_batch.checkout_repo() is None
+
 
 class TestWorktreeMatcher:
     @pytest.fixture
@@ -437,7 +503,8 @@ class TestWorktreeMatcher:
         root = tmp_path / ".maverick" / "worktrees"
 
         def install(*pairs: tuple[str, str]) -> None:
-            listing = [
+            listing = [worktree.Worktree(path=tmp_path, branch="main", head="m")]
+            listing += [
                 worktree.Worktree(path=Path(path), branch=branch, head="x")
                 for path, branch in pairs
             ]
@@ -462,13 +529,20 @@ class TestWorktreeMatcher:
             43: [root / "a"],
         }
 
-    def test_checkout_outside_the_worktrees_directory_is_excluded(self, trees, tmp_path):
+    def test_paths_outside_the_worktrees_directory_are_excluded(self, trees, tmp_path):
         root, install = trees
         install(
-            (str(tmp_path), "feat/42-main-checkout"),
             (str(tmp_path / "elsewhere" / "wt"), "feat/42-elsewhere"),
+            (str(tmp_path / ".maverick" / "worktrees-old" / "wt"), "feat/42-old"),
+            (str(tmp_path / "x" / ".maverick" / "worktrees" / "wt"), "feat/42-nested"),
+            (str(root), "feat/42-root-itself"),
             (str(root / "detached"), ""),
         )
+        assert authorize_batch._story_worktrees([42]) == {}
+
+    def test_main_checkout_is_never_a_story_worktree(self, monkeypatch, tmp_path):
+        listing = [worktree.Worktree(path=tmp_path, branch="feat/42-x", head="m")]
+        monkeypatch.setattr(worktree, "list_worktrees", lambda: listing)
         assert authorize_batch._story_worktrees([42]) == {}
 
     def test_two_worktrees_for_one_issue_write_nothing(
@@ -479,7 +553,10 @@ class TestWorktreeMatcher:
         a.mkdir(parents=True)
         b.mkdir(parents=True)
         install((str(a), "feat/42-a"), (str(b), "fix/42-b"))
-        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "o/r")
+        monkeypatch.setattr(
+            authorize_batch, "checkout_repo", lambda: ("github.com", "o/r")
+        )
+        monkeypatch.delenv("GH_HOST", raising=False)
         github({42: LABELLED})
         rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "42", "infra", "--json"))
         assert rc == 0

@@ -12,7 +12,8 @@ caller's working directory: the coordinator's checkout gains no scope. An
 issue that is authorized but has no worktree yet is reported as
 ``verified``; its story agent records the grant in its own worktree with the
 single form when it starts. Worktrees are matched by issue number, so
-nothing is written unless the checkout's ``origin`` is the repository named.
+nothing is written unless the checkout's ``origin`` is the repository named,
+on the host ``gh`` queries for it (``GH_HOST``, else ``github.com``).
 
 The batch does not identify its caller, and neither does the single form:
 a grant requires the authorization on the GitHub issue, which only a person
@@ -22,6 +23,7 @@ adds.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -45,12 +47,16 @@ MAX_ISSUE_NUMBER = 9_999_999
 
 _BRANCH_ISSUE_RE = re.compile(r"(?:issue-)?([0-9]+)(?:-|$)")
 _ISSUE_TOKEN_RE = re.compile(r"#?([0-9]{1,7})")
-#: owner/name straight after the host of an SSH (``git@host:o/n.git``,
-#: ``ssh://git@host/o/n``) or HTTPS remote URL. Local paths do not match.
-_REMOTE_REPO_RE = re.compile(
-    r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?[^/\s]+/|[^@/\s]+@[^:/\s]+:)"
-    r"([^/:\s]+)/([^/\s]+?)(?:\.git)?/?$"
+_PATH_RE = r"(?P<owner>[^/:\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?$"
+#: ``scheme://[user@]host[:port]/owner/name`` (HTTPS, ``ssh://``).
+_URL_REMOTE_RE = re.compile(
+    r"^[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?(?P<host>[^/:@\s]+)(?::[0-9]*)?/" + _PATH_RE
 )
+#: scp-like ``user@host:owner/name``. Local paths match neither form.
+_SCP_REMOTE_RE = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):" + _PATH_RE)
+#: What ``<repo>`` must look like: ``owner/name``, as ``gh --repo`` takes it
+#: without a host.
+_REPO_ARG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 class BatchRequestError(ValueError):
@@ -113,33 +119,63 @@ def select_open_issues(
     return [int(row["number"]) for row in rows]
 
 
-def _repo_from_remote_url(url: str) -> str | None:
-    m = _REMOTE_REPO_RE.search(url.strip())
-    return f"{m.group(1)}/{m.group(2)}" if m else None
+def validate_repo(repo: str) -> None:
+    """Refuse a ``<repo>`` that is not a bare ``owner/name``."""
+    if not _REPO_ARG_RE.fullmatch(repo):
+        raise BatchRequestError(
+            f"<repo> must be owner/name, not {repo!r}; for a host other than "
+            "github.com set GH_HOST, as for gh"
+        )
 
 
-def checkout_repo() -> str | None:
-    """``owner/name`` of the current checkout, or ``None`` if unknown.
+def expected_host() -> str:
+    """The host ``gh`` queries for a bare ``owner/name``."""
+    return (os.environ.get("GH_HOST") or "github.com").strip().lower()
 
-    Parsed locally from the ``origin`` remote URL; falls back to ``gh repo
-    view`` only when that cannot be read or parsed.
+
+def _parse_remote_url(url: str) -> tuple[str, str] | None:
+    """``(host, owner/name)`` from a remote URL; credentials are dropped."""
+    url = url.strip()
+    m = _URL_REMOTE_RE.match(url) or _SCP_REMOTE_RE.match(url)
+    if not m:
+        return None
+    return m.group("host").lower(), f"{m.group('owner')}/{m.group('name')}"
+
+
+def checkout_repo() -> tuple[str, str] | None:
+    """``(host, owner/name)`` of the current checkout, or ``None`` if unknown.
+
+    Parsed locally from the ``origin`` remote URL; falls back to the ``url``
+    from ``gh repo view`` only when that cannot be read or parsed.
     """
     try:
         url = subprocess.run(
             ["git", "remote", "get-url", "origin"],
             capture_output=True, text=True, check=True,
         ).stdout
-        parsed = _repo_from_remote_url(url)
+        parsed = _parse_remote_url(url)
         if parsed:
             return parsed
     except (subprocess.CalledProcessError, OSError):
         pass
     try:
-        out = coordinator._gh("repo", "view", "--json", "nameWithOwner")
-        name = json.loads(out).get("nameWithOwner")
-        return str(name) if name else None
+        out = coordinator._gh("repo", "view", "--json", "url")
+        return _parse_remote_url(str(json.loads(out).get("url") or ""))
     except (subprocess.CalledProcessError, OSError, ValueError, AttributeError):
         return None
+
+
+def _write_refusal(repo: str) -> str | None:
+    """Why no grant may be written from this checkout, or ``None`` if one may."""
+    host = expected_host()
+    here = checkout_repo()
+    if here is None:
+        return "could not determine this checkout's repository"
+    if here[0] != host:
+        return f"this checkout is on {here[0]}, not {host}"
+    if here[1].lower() != repo.lower():
+        return f"this checkout is not {repo}"
+    return None
 
 
 def _story_worktrees(issues: list[int]) -> dict[int, list[Path]]:
@@ -152,9 +188,13 @@ def _story_worktrees(issues: list[int]) -> dict[int, list[Path]]:
         trees = worktree.list_worktrees()
     except (subprocess.CalledProcessError, OSError):
         return found
-    marker = worktree.WORKTREE_ROOT.as_posix()
-    for tree in trees:
-        if marker not in tree.path.as_posix() or not tree.branch:
+    if not trees:
+        return found
+    # `git worktree list` always lists the main worktree first.
+    root = (trees[0].path / worktree.WORKTREE_ROOT).resolve()
+    for tree in trees[1:]:
+        path = tree.path.resolve()
+        if path == root or not path.is_relative_to(root) or not tree.branch:
             continue
         m = _BRANCH_ISSUE_RE.match(tree.branch.rsplit("/", 1)[-1])
         if m and int(m.group(1)) in wanted:
@@ -219,15 +259,21 @@ def authorize_batch(
     """Verify and grant *scope* for each issue; one failure never stops the rest."""
     scope = scope.strip().lower()
     issues = normalise_issues(issues)
-    here = checkout_repo()
+    validate_repo(repo)
     # Worktrees are matched by issue number alone, so a grant may only be
     # written when this checkout is the repository the issues were verified in.
-    same_repo = here is not None and here.lower() == repo.lower()
-    trees = _story_worktrees(issues) if same_repo else {}
-    elsewhere = None if same_repo else f"this checkout is not {repo}"
+    elsewhere = _write_refusal(repo)
+    trees = {} if elsewhere else _story_worktrees(issues)
     results = [
         _one(repo, n, scope, trees.get(n, []), env, elsewhere) for n in issues
     ]
     ok = sum(1 for r in results if r["status"] in OK_STATUSES)
     outcome = "all" if ok == len(results) else ("none" if ok == 0 else "partial")
-    return {"repo": repo, "scope": scope, "outcome": outcome, "results": results}
+    written = sum(1 for r in results if r["status"] == GRANTED)
+    return {
+        "repo": repo,
+        "scope": scope,
+        "outcome": outcome,
+        "grants_written": written,
+        "results": results,
+    }
