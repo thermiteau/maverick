@@ -751,8 +751,10 @@ the auto-merge path as written.
    `e2e/` outside a source tree) and comment-only changes are cleared by the scan itself,
    and files matching the base branch's `scope_guards.test_paths` or
    `scope_guards.auth_paths_exclude_paths` globs are listed as "excluded
-   by project config". Never add those globs in the same PR to get past
-   the scan: the scan ignores them until merged, and the config change
+   by project config". Files matching `scope_guards.auth_paths_always`
+   are listed as "held by project config" and gate over every clearing
+   rule. Never add or remove those globs in the same PR to get past
+   the scan: the scan ignores the change until merged, and the config change
    itself gates. Only a project that set `scope_guards.auth_scan:
    "advisory"` treats auth-path hits as advisory, and then only with
    `PASS`; CI workflow definitions always gate.

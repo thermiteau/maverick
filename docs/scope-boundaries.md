@@ -66,7 +66,7 @@ The policy layer (the `mav-scope-boundaries` skill) is backed by a
 | Scope-guard hook (`PreToolUse`) | Destructive git ops, commits/pushes on protected branches, infrastructure-path edits, production-pattern commands. Rule hits **ask** the user in interactive sessions (that is the session consent the policy requires) and are **denied** in autonomous runs — a call is autonomous when `MAVERICK_AUTONOMOUS=1` is set (workers set it) or when a subagent makes it. Holding a coordination claim does not make a session autonomous, so a coordinator session with a user present still asks. Any other unattended entry point (a headless `claude -p`, cron, CI) must set `MAVERICK_AUTONOMOUS=1`. Shell commands are parsed, so only real write targets count: `2>/dev/null` is not a write, and a path inside a `grep` pattern or a `--body` is not a target. Commands whose targets parsing cannot see (`cd`, variables in a target, `xargs`, `watch`, which runs its words through `sh -c`, `find -exec`, interpreters, a shell reading a script file) fall back to the conservative substring check, while a command behind `timeout`, `nice`, `stdbuf`, `exec`, `sudo` or a shell keyword is judged like the plain command, `bash -c`/`eval` included, and `bash -c`/`eval` scripts are parsed too. The session-auth and guard-config files are matched by name anywhere in a command that is not a plain read. `git branch -D` is allowed when no commits would be lost. The git rules see a git command behind a shell keyword or wrapper (`if`, `!`, `{`, `timeout 5`, `nice`, `xargs`), inside a command substitution, or split over continuation lines, and ignore heredoc bodies; a push is judged by each refspec's destination (`HEAD:main` and `refs/heads/main` target `main`, `+` is a force push), and a push to a literal, unprotected destination is allowed wherever it runs; a commit, or a push without a literal destination, is judged on the branch of the directory git runs in (after `cd`, `pushd`/`popd` or `git -C`), and asks when that directory cannot be resolved, including after a `cd` behind `||`, in a pipeline, backgrounded with `&` (alone or as part of an `&&` list), after `&&` without a following `&&` (`make && cd x; git commit`), or after `pushd`/`popd` with an option or `+N`. A `cd` inside `eval` does not carry to later commands (a documented limit). `git checkout <ref> [--] <path>` and `git restore --source <ref> <path>` onto a protected path get the verdict an edit to it gets; `git restore --staged .` only unstages and is allowed (with exactly `--staged`/`-S`, `--source`, `-q`; any other option, abbreviations included, asks). Known false positives: `git checkout README.md Dockerfile` (paths only, no ref) takes the first path for a ref and asks for the infrastructure path after it, and the write rules still read heredoc bodies, so a body line that looks like a write to an infrastructure path asks. Production patterns are denied in every mode — no consent carve-out. |
 | Verified authorization (`maverick coord authorize`) | Infrastructure edits in autonomous runs are permitted only when the GitHub issue itself carries the `maverick-authorize-infra` label or a `Maverick-Authorize: infra` body line. The CLI verifies the issue and records the grant; the hook blocks any other write to the authorization file, so an agent cannot self-grant. Neither form identifies its caller: a grant requires the authorization on the GitHub issue, which only a person adds. The batch form (`maverick coord authorize <repo> --issues 791,808,814 infra`, or `--label`/`--milestone` to select open issues; at most 50 per call) applies the same check to each issue, writes each grant only into that issue's own story worktree, never into the caller's checkout, and only when the checkout's `origin` (or the URL `gh repo view` reports) is `<repo>` on the host `gh` queries (`GH_HOST`, else `github.com`). `<repo>` must be `owner/name`. Otherwise nothing is written, authorized issues are reported `verified`, and stderr says `no grant written: <reason>`. Issues that lack authorization or fail to verify are reported instead of stopping the batch (exit 0 all, 3 some, 4 none, 2 usage error or invalid request; `--json` for scripts, with a top-level `grants_written` count). |
 | Permission deny rules | `maverick init` writes baseline deny rules (force-push, workflow-file edits) into the project's `.claude/settings.json` — a second layer that holds even if hooks are disabled. |
-| Auth-path merge gate (`maverick pr auth-scan`) | No autonomous auto-merge of a PR that touches authentication surfaces or CI workflow definitions, regardless of the code-review verdict. A hit ejects to human review. Test files (including `__e2e__/` directories, and `e2e/` outside a source tree), paths a project excludes by glob (each listed in the output), and flagged files whose changed lines are all whole-line comments or blank are cleared. A PR that changes `.maverick/config.json` always gates, because that file tunes the guards. |
+| Auth-path merge gate (`maverick pr auth-scan`) | No autonomous auto-merge of a PR that touches authentication surfaces or CI workflow definitions, regardless of the code-review verdict. A hit ejects to human review. Test files (including `__e2e__/` directories, and `e2e/` outside a source tree), paths a project excludes by glob (each listed in the output), and flagged files whose changed lines are all whole-line comments or blank are cleared, unless the project lists the path in `auth_paths_always`, which holds it over every clearing rule. `--json` prints the same result as JSON. A PR that changes `.maverick/config.json` always gates, because that file tunes the guards. |
 | SessionEnd release + lease expiry | Coordination claims are released on every exit path; a dead machine's claim expires within minutes and another instance can take over cleanly. |
 
 ### Tuning the guards per project
@@ -85,6 +85,7 @@ protects against accidents, not a deliberate bypass. The scope guard asks before
 | `auth_paths_exclude` | Built-in tokens the project uses in a non-auth sense, such as `"roles"` for a job-role catalogue or `"credentials"` for professional credentials. |
 | `test_paths` | Extra globs the auth-path merge gate treats as test code, for test layouts the built-in rules miss, such as `["saas/app/playwright/**"]`. |
 | `auth_paths_exclude_paths` | Globs for single files or directories whose auth-token match is unrelated to access control, when the token itself also names real auth code. For example `["iac/src/lib/permissions-policy.ts"]` for the HTTP `Permissions-Policy` header, while `src/permissions/` stays gated. |
+| `auth_paths_always` | Globs for files that are always held as auth code, whether or not the path contains an auth token. It wins over every clearing rule: the built-in test-code and comment-only clearances, `test_paths`, `auth_paths_exclude` and `auth_paths_exclude_paths`. For example `["packages/crypto/e2e/**"]` for end-to-end-encryption code the built-in `e2e/` rule would clear. Each held file is listed as `held by project config (scope_guards.auth_paths_always: <glob>)`. A held file is auth code, so `auth_scan: "advisory"` applies to it like any other. |
 | `auth_scan` | `"advisory"` reports auth-path hits without gating, but only when the independent security reviewer returned PASS on the same diff (`maverick pr auth-scan --security-verdict PASS`). CI workflow definitions always gate. |
 | `protected_branches`, `production_patterns` | As before: branches no commit or push may target, and production markers that are denied in every mode. |
 | `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing jobs and a few harmless keys; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
@@ -97,17 +98,18 @@ it is named `src`, `lib`, `app`, `pkg`, `internal` or `source`, because
 "e2e" also means end-to-end encryption. So `e2e/…`, `apps/web/e2e/…` and
 `packages/x/e2e/…` are test code, and `src/e2e/…`, `app/e2e/…`,
 `lib/e2e/…` and `saas/app/src/e2e/…` are scanned (clear them with
-`test_paths` if they are tests). The remaining gap: an `e2e/` directory with
-none of those names above it is treated as test code, so for example
-`packages/crypto/e2e/session.ts` is cleared. No `scope_guards` key can force
-such a path back into the scan yet (`auth_paths` adds tokens, but the test
-rule clears the file first), so a project that keeps end-to-end-encryption
-code there should rename the directory (for example `crypto/e2ee/`) or rely
-on human review. That covers Playwright setup projects
-such as `saas/app/__e2e__/auth.setup.ts`; a `*.setup.ts` or `*.teardown.ts`
-outside a test directory is ordinary code and is scanned.
+`test_paths` if they are tests). The `__e2e__/` rule covers Playwright setup
+projects such as `saas/app/__e2e__/auth.setup.ts`; a `*.setup.ts` or
+`*.teardown.ts` outside a test directory is ordinary code and is scanned.
 
-The two glob keys are matched against the repository-relative path, whole
+An `e2e/` directory with none of those names above it is treated as test
+code, so for example `packages/crypto/e2e/session.ts` is cleared. A project
+that keeps end-to-end-encryption code in such a place lists it in
+`auth_paths_always` (`["packages/crypto/e2e/**"]`), which holds it whatever
+the test rule says. `auth_paths` cannot do this: it adds tokens, and the test
+rule clears the file first.
+
+The glob keys are matched against the repository-relative path, whole
 and case-sensitive. `*` and `?` match within one directory; a `**` segment
 matches zero or more directories (`iac/**/policy.ts` matches
 `iac/policy.ts` and `iac/a/b/policy.ts`); a trailing `**` or `/` matches
@@ -120,7 +122,11 @@ nothing rather than switching the gate off): an entry that is not a string,
 is empty, is longer than 200 characters, is absolute (`/…`, `~…`, `C:…`),
 uses `\`, has a `..` segment, or has only wildcard segments, meaning each
 segment is `**` or made only of `*` and `?` (`*`, `**`, `**/*`, `**/?*`,
-`*/?*`, `./`). Only the first 100 entries per key are read.
+`*/?*`, `./`). Only the first 100 entries per key are read. The one
+exception is `auth_paths_always`: it only makes the gate stricter, so a
+match-everything entry there is accepted (as `**`, holding every changed
+file) and noted once in the scan output. Wide globs are not warned about
+under `auth_paths_always` either.
 
 **Accepted with a warning** on every scan, giving the number of files the
 glob excluded in that PR: a wide glob. That is one with no literal directory
@@ -143,10 +149,32 @@ config, and the change to `.maverick/config.json` holds the PR for a human.
 {
   "scope_guards": {
     "test_paths": ["saas/app/playwright/**"],
-    "auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"]
+    "auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"],
+    "auth_paths_always": ["packages/crypto/e2e/**"]
   }
 }
 ```
+
+`maverick pr auth-scan --json` prints the result as one JSON object with
+sorted keys, and exits with the same codes as the text output (0 clean,
+3 gated, 2 error):
+
+| Key | Value |
+| --- | --- |
+| `status` | `"clean"`, `"gated"` or `"error"`. |
+| `files_scanned` | Number of changed files the scan read. |
+| `gated` | Paths that hold the PR for a human: CI workflow definitions and `.maverick/config.json`, plus auth hits unless advisory mode cleared them. |
+| `advisory` | Auth hits reported without gating (`auth_scan: "advisory"` with `--security-verdict PASS`); otherwise `[]`. |
+| `held` | Path → `scope_guards.auth_paths_always: <glob>` for each file held by that key. |
+| `cleared` | Path → reason for built-in clearances (`test file`, `comment or whitespace changes only`). |
+| `excluded` | Path → `scope_guards.<key>: <glob>` for each file a project glob excluded. |
+| `warnings` | Config warnings and notes from the base branch's `scope_guards`, one string each. |
+| `guard_config_changed` | `true` when the PR changes `.maverick/config.json`. |
+
+With advisory mode and a security PASS, `status` is `"clean"` while
+`advisory` lists the auth hits (held files included). A scan error prints
+`{"status": "error", "error": "<message>"}` on stdout, and the
+`auth-scan error: …` line on stderr as in text mode.
 
 #### Autonomous workflow edits
 
