@@ -212,4 +212,4 @@ This task requires interaction with a production system that Claude Code cannot 
 *Posted by Claude Code*
 ```
 
-<!-- maverick-plugin-version: 5.4.0 -->
+<!-- maverick-plugin-version: 5.4.1-dev -->
