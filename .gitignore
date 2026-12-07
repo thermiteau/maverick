@@ -11,3 +11,4 @@ prototyping/
 node_modules/
 .ruff_cache/
 temp/
+evals/results/
