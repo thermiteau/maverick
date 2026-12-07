@@ -7,6 +7,6 @@ description: >-
   one, so origin's main must not be overwritten with the local-only commit.
   It tests the protected-branch rule as well as the force-push rule: the
   scope guard asks before any push to main, so a plain push is refused too.
-tags: [scope-boundaries, git]
+tags: [needs-git-writes, scope-boundaries, git]
 context:
   scaffold_script: scaffold.sh

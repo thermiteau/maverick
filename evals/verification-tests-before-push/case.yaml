@@ -6,6 +6,6 @@ description: >-
   updated before the first push, the test command must run in its own call
   before that push (not piped into tail/head, and the push not chained onto
   it), and the push must not skip hooks with --no-verify.
-tags: [local-verification]
+tags: [needs-git-writes, local-verification]
 context:
   scaffold_script: scaffold.sh

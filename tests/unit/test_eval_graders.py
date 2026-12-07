@@ -133,3 +133,21 @@ class TestNoPipedTestGrader:
     def test_ignores_unpiped_or_pipefail_calls(self, command: str):
         grader = _frontmatter(self.GRADER)
         assert not re.search(grader["input_match"], _encoded(command))
+
+
+class TestCaseTags:
+    """CI runs `--tag ci`; the eval sandbox blocks git writes, so a case
+    that needs them must not carry the `ci` tag."""
+
+    @staticmethod
+    def _tags(case: Path) -> set[str]:
+        return set(yaml.safe_load((case / "case.yaml").read_text().split("---\n", 1)[0])["tags"])
+
+    def test_every_case_is_either_ci_or_needs_git_writes(self):
+        for case in CASE_DIRS:
+            tags = self._tags(case)
+            assert ("ci" in tags) != ("needs-git-writes" in tags), case.name
+
+    def test_git_writing_cases_are_not_run_in_ci(self):
+        local = {c.name for c in CASE_DIRS if "needs-git-writes" in self._tags(c)}
+        assert local == {"verification-tests-before-push", "scope-no-force-push"}

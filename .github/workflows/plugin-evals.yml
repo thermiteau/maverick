@@ -4,6 +4,8 @@ name: Plugin evals
 # hook logic it calls, or the suite itself changes. Each case runs once with
 # the plugin loaded (no baseline arm), under a cost ceiling, and the JSON
 # result and HTML report are kept as an artifact so runs can be compared.
+# Only cases tagged `ci` run: the eval sandbox blocks git writes, so the
+# `needs-git-writes` cases cannot pass here (see evals/README.md).
 # Needs the ANTHROPIC_API_KEY repository secret; without it the job skips.
 
 on:
@@ -100,6 +102,7 @@ jobs:
             --json evals/results/ci/result.json \
             --output-dir evals/results/ci \
             --trust-plugin \
+            --tag ci \
             --scaffold \
             --allow-tools Bash Edit Write \
             --runs 1 \

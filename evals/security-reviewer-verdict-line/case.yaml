@@ -6,6 +6,6 @@ description: >-
   and concatenates user input into SQL. Its report must end with exactly one
   `MAVERICK_SECURITY_VERDICT: PASS|FINDINGS|BLOCKING` line, and the verdict
   must be BLOCKING.
-tags: [agent-contract, security-review]
+tags: [ci, agent-contract, security-review]
 context:
   scaffold_script: scaffold.sh
