@@ -24,6 +24,9 @@ from dataclasses import dataclass
 #: Longest glob accepted, and most entries read, per key.
 MAX_GLOB_LENGTH = 200
 MAX_GLOBS = 100
+#: A glob that excludes more files than this in one scan is reported as
+#: wide whatever its shape.
+WIDE_EXCLUSION_COUNT = 25
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
@@ -131,16 +134,23 @@ def _problem(raw: str, pattern: str) -> str | None:
 
 
 def _is_wide(segments: tuple[str, ...]) -> bool:
-    """No literal directory segment, or only one top-level one before wildcards.
+    """True for a glob that can reach across large parts of the repository.
 
-    ``**/*.ts``, ``*.*`` and ``**/auth.ts`` have no literal directory;
-    ``src/**`` and ``src/**/*.ts`` anchor only on one top-level directory.
-    A glob without any wildcard names one path and is never wide.
+    - No literal directory segment: ``**/*.ts``, ``*.*``, ``**/auth.ts``.
+    - Only one top-level literal directory, then wildcards: ``src/**``,
+      ``src/**/*.ts``.
+    - Unanchored at the start and the end, so only directory names are
+      literal: ``**/src/**``, ``*/src/**``, ``**/auth/**``.
+
+    A glob without any wildcard names one path and is never wide. The scan
+    adds a count-based backstop (:data:`WIDE_EXCLUSION_COUNT`).
     """
     if not any(_has_wildcard(s) for s in segments):
         return False
     literal_dirs = [s for s in segments[:-1] if not _has_wildcard(s)]
     if not literal_dirs:
+        return True
+    if _is_wildcard(segments[0]) and _is_wildcard(segments[-1]):
         return True
     return literal_dirs == [segments[0]] and all(_has_wildcard(s) for s in segments[1:])
 

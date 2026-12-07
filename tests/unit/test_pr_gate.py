@@ -413,7 +413,12 @@ class TestProjectGlobs:
             ("iac/src/lib/permissions-policy.ts", False),
             ("iac/**/permissions-policy.ts", False),
             ("saas/app/playwright/**", False),
-            ("**/__e2e__/**", False),
+            ("saas/app/__e2e__/**", False),
+            ("**/src/**", True),
+            ("*/src/**", True),
+            ("**/auth/**", True),
+            ("**/__e2e__/**", True),
+            ("**/auth/*.ts", False),
             ("auth.ts", False),
         ],
     )
@@ -421,6 +426,21 @@ class TestProjectGlobs:
         globs, warnings = path_globs.project_globs({"k": [pattern]}, "k")
         assert warnings == []
         assert globs[0].wide is wide
+
+    @pytest.mark.parametrize("count, warned", [(25, False), (26, True)])
+    def test_count_backstop_reports_targeted_glob_as_wide(self, count, warned):
+        guards = {"auth_paths_exclude_paths": ["iac/policies/**", "iac/src/lib/permissions-policy.ts"]}
+        paths = [f"iac/policies/permissions-{i}.ts" for i in range(count)]
+        paths.append("iac/src/lib/permissions-policy.ts")
+        result = pr_gate.scan(paths, guards=guards)
+        assert result.auth_hits == []
+        expected = (
+            [f"wide glob scope_guards.auth_paths_exclude_paths: iac/policies/** "
+             f"(excluded {count} file(s) in this PR)"]
+            if warned
+            else []
+        )
+        assert result.warnings == expected
 
     def test_wide_glob_warned_with_count_on_every_scan(self):
         guards = {"auth_paths_exclude_paths": ["**/*-policy.ts", "iac/**/permissions.ts"]}

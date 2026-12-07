@@ -12,13 +12,13 @@ False positives are cheap by design: a hit ejects the PR to ``needs-human``
 a long autonomous run can strand most of its PRs on generic words — so the
 scan narrows itself (#167):
 
-- Executable test code is never auth-sensitive: code files under
-  ``tests/``, ``test/``, ``__tests__/`` or ``__e2e__/`` (which covers
-  Playwright's ``auth.setup.ts``), under an ``e2e/`` with no ``src``,
-  ``lib``, ``app``, ``pkg``, ``internal`` or ``source`` directory above
-  it, ``*.test.<ext>`` and
-  ``*.spec.<ext>`` with a code extension, and ``*_test.go``. Data and
-  config files (``.json``, ``.yml``) never count as tests.
+- Executable test code is never auth-sensitive. That means code files
+  under ``tests/``, ``test/``, ``__tests__/`` or ``__e2e__/`` (which
+  covers Playwright's ``auth.setup.ts``); code files under an ``e2e/``
+  with no ``src``, ``lib``, ``app``, ``pkg``, ``internal`` or ``source``
+  directory above it; ``*.test.<ext>`` and ``*.spec.<ext>`` with a code
+  extension; and ``*_test.go``. Data and config files (``.json``,
+  ``.yml``) never count as tests.
 - A flagged file whose diff changes only comments or blank lines is cleared.
 - ``scope_guards.auth_paths_exclude`` removes tokens a project uses in a
   non-auth sense (``roles``, ``credentials``, ``session``).
@@ -40,7 +40,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from maverick.path_globs import first_match, project_globs
+from maverick.path_globs import WIDE_EXCLUSION_COUNT, first_match, project_globs
 
 #: Path segments / filename tokens that mark a file as auth-sensitive.
 #: Matched against whole path segments and ``[-_.]``-split filename tokens,
@@ -334,8 +334,8 @@ def scan(
     # Wide globs are accepted, so they are reported on every run, not once.
     for key, globs in ((TEST_PATHS_KEY, test_globs), (AUTH_EXCLUDE_PATHS_KEY, exclude_globs)):
         for glob in globs:
-            if glob.wide:
-                count = excluded_by.get((key, glob.pattern), 0)
+            count = excluded_by.get((key, glob.pattern), 0)
+            if glob.wide or count > WIDE_EXCLUSION_COUNT:
                 result.warnings.append(
                     f"wide glob scope_guards.{key}: {glob.pattern} "
                     f"(excluded {count} file(s) in this PR)"

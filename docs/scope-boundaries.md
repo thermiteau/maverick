@@ -95,7 +95,13 @@ it is named `src`, `lib`, `app`, `pkg`, `internal` or `source`, because
 "e2e" also means end-to-end encryption. So `e2e/…`, `apps/web/e2e/…` and
 `packages/x/e2e/…` are test code, and `src/e2e/…`, `app/e2e/…`,
 `lib/e2e/…` and `saas/app/src/e2e/…` are scanned (clear them with
-`test_paths` if they are tests). That covers Playwright setup projects
+`test_paths` if they are tests). The remaining gap: an `e2e/` directory with
+none of those names above it is treated as test code, so for example
+`packages/crypto/e2e/session.ts` is cleared. No `scope_guards` key can force
+such a path back into the scan yet (`auth_paths` adds tokens, but the test
+rule clears the file first), so a project that keeps end-to-end-encryption
+code there should rename the directory (for example `crypto/e2ee/`) or rely
+on human review. That covers Playwright setup projects
 such as `saas/app/__e2e__/auth.setup.ts`; a `*.setup.ts` or `*.teardown.ts`
 outside a test directory is ordinary code and is scanned.
 
@@ -115,10 +121,14 @@ segment is `**` or made only of `*` and `?` (`*`, `**`, `**/*`, `**/?*`,
 `*/?*`, `./`). Only the first 100 entries per key are read.
 
 **Accepted with a warning** on every scan, giving the number of files the
-glob excluded in that PR: a wide glob, one with no literal directory segment
-(`**/*.ts`, `*.*`, `**/auth.ts`) or whose only literal directory is the
-first segment, followed only by wildcard segments (`src/**`,
-`src/**/*.ts`, `iac/`).
+glob excluded in that PR: a wide glob. That is one with no literal directory
+segment (`**/*.ts`, `*.*`, `**/auth.ts`); one whose only literal directory is
+the first segment, followed only by wildcard segments (`src/**`,
+`src/**/*.ts`, `iac/`); one that starts and ends with a wildcard-only
+segment, so only directory names are literal (`**/src/**`, `*/src/**`,
+`**/auth/**`); and any glob that excluded more than 25 files in that scan.
+A targeted glob such as `iac/src/lib/permissions-policy.ts` or
+`saas/app/__e2e__/**` gets no warning unless it trips the count.
 
 A glob never clears CI workflow
 definitions or `.maverick/config.json`. Every file a glob excludes is listed

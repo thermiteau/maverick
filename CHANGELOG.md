@@ -24,8 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entries over 200 characters, absolute paths, backslashes, `..` segments,
   and globs whose every segment is `**` or only `*`/`?` (`**/*`, `**/?*`).
   Accepted but warned on every scan, with the number of files excluded:
-  globs with no literal directory (`**/*.ts`, `*.*`) or anchored only on one
-  top-level directory (`src/**`). Every file a glob excludes is listed as
+  globs with no literal directory (`**/*.ts`, `*.*`), anchored only on one
+  top-level directory (`src/**`), or with wildcards at both ends
+  (`**/src/**`), and any glob that excluded more than 25 files. An `e2e/`
+  outside those source directories (`packages/crypto/e2e/`) is still
+  cleared, and no key can force it back into the scan yet. Every file a glob excludes is listed as
   `excluded by project config` with its glob, and a PR that changes the
   config still holds for a human.
 
