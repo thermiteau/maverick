@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from maverick import coordinator
+from maverick.repo_identity import branch_issue, parse_remote_url
 
 #: Upper bound on issues per call, after de-duplication.
 MAX_BATCH_ISSUES = 50
@@ -45,15 +46,7 @@ OK_STATUSES = frozenset({GRANTED, VERIFIED})
 #: Highest issue number accepted in ``--issues``.
 MAX_ISSUE_NUMBER = 9_999_999
 
-_BRANCH_ISSUE_RE = re.compile(r"(?:issue-)?([0-9]+)(?:-|$)")
 _ISSUE_TOKEN_RE = re.compile(r"#?([0-9]{1,7})")
-_PATH_RE = r"(?P<owner>[^/:\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?$"
-#: ``scheme://[user@]host[:port]/owner/name`` (HTTPS, ``ssh://``).
-_URL_REMOTE_RE = re.compile(
-    r"^[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?(?P<host>[^/:@\s]+)(?::[0-9]*)?/" + _PATH_RE
-)
-#: scp-like ``user@host:owner/name``. Local paths match neither form.
-_SCP_REMOTE_RE = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):" + _PATH_RE)
 #: What ``<repo>`` must look like: ``owner/name``, as ``gh --repo`` takes it
 #: without a host. Neither part may start with ``-`` and the owner may not
 #: start with ``.``, so the value can never be read as an option or a relative
@@ -138,15 +131,6 @@ def expected_host() -> str:
     return (os.environ.get("GH_HOST") or "github.com").strip().lower()
 
 
-def _parse_remote_url(url: str) -> tuple[str, str] | None:
-    """``(host, owner/name)`` from a remote URL; credentials are dropped."""
-    url = url.strip()
-    m = _URL_REMOTE_RE.match(url) or _SCP_REMOTE_RE.match(url)
-    if not m:
-        return None
-    return m.group("host").lower(), f"{m.group('owner')}/{m.group('name')}"
-
-
 def checkout_repo() -> tuple[str, str] | None:
     """``(host, owner/name)`` of the current checkout, or ``None`` if unknown.
 
@@ -158,14 +142,14 @@ def checkout_repo() -> tuple[str, str] | None:
             ["git", "remote", "get-url", "origin"],
             capture_output=True, text=True, check=True,
         ).stdout
-        parsed = _parse_remote_url(url)
+        parsed = parse_remote_url(url)
         if parsed:
             return parsed
     except (subprocess.CalledProcessError, OSError):
         pass
     try:
         out = coordinator._gh("repo", "view", "--json", "url")
-        return _parse_remote_url(str(json.loads(out).get("url") or ""))
+        return parse_remote_url(str(json.loads(out).get("url") or ""))
     except (subprocess.CalledProcessError, OSError, ValueError, AttributeError):
         return None
 
@@ -201,9 +185,9 @@ def _story_worktrees(issues: list[int]) -> dict[int, list[Path]]:
         path = tree.path.resolve()
         if path == root or not path.is_relative_to(root) or not tree.branch:
             continue
-        m = _BRANCH_ISSUE_RE.match(tree.branch.rsplit("/", 1)[-1])
-        if m and int(m.group(1)) in wanted:
-            found.setdefault(int(m.group(1)), []).append(tree.path)
+        issue = branch_issue(tree.branch)
+        if issue is not None and issue in wanted:
+            found.setdefault(issue, []).append(tree.path)
     return found
 
 

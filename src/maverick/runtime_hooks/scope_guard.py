@@ -32,7 +32,10 @@ Decision model (open design decision #1 in the modernization plan):
 - Infrastructure edits are allowed in autonomous mode only when
   ``.maverick/session-auth.json`` records the ``infra`` scope, which
   ``maverick coord authorize`` writes after verifying the authorization on
-  the GitHub issue itself.
+  the GitHub issue itself, and only in a checkout of the repository and
+  issue it records (:mod:`.session_grant`, #204).
+- A subagent whose Maverick agent config declares ``writable_paths`` is
+  denied any write outside them (:mod:`.agent_writes`, #206).
 
 Shell commands are tokenized with :mod:`shlex`, so only real write
 targets count: redirect targets (``2>/dev/null`` and ``2>&1`` are not
@@ -72,7 +75,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from maverick.runtime_hooks import pr_guard, shell_shape
+from maverick.runtime_hooks import agent_writes, pr_guard, session_grant, shell_shape
 from maverick.runtime_hooks.adapters import ToolCall
 from maverick.runtime_hooks.shell_shape import command_name
 
@@ -212,14 +215,6 @@ def is_autonomous(env: dict[str, str], call: ToolCall | None = None) -> bool:
     if env.get("MAVERICK_AUTONOMOUS") == "1":
         return True
     return bool(call is not None and call.subagent)
-
-
-def _session_auth_scopes(cwd: Path) -> set[str]:
-    try:
-        raw = json.loads((cwd / SESSION_AUTH_REL).read_text())
-        return {str(s) for s in raw.get("scopes", [])}
-    except (OSError, json.JSONDecodeError, AttributeError):
-        return set()
 
 
 # ---------------------------------------------------------------------------
@@ -893,6 +888,13 @@ def decide(call: ToolCall) -> Verdict:
                 "authorize`, which verifies authorization on the GitHub issue.",
                 always_deny=True,
             )
+        # A subagent writing outside its declared writable_paths (#206). It is
+        # always a subagent, so ASK would deny too; always_deny keeps the
+        # consent and `coord authorize` advice, which cannot unlock it, out
+        # of the reason.
+        outside = agent_writes.refusal(call.caller, path, cwd) if call.caller else None
+        if outside:
+            return Verdict(DENY, outside, always_deny=True)
         if _is_guard_config(path):
             return Verdict(ASK, _GUARD_CONFIG_ASK)
         if _is_infra_path(path):
@@ -1142,15 +1144,21 @@ def _is_opaque(segments: list[_Segment]) -> bool:
     return False
 
 
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _only_plain_reads(segments: list[_Segment]) -> bool:
     """Every simple command is a known reader with no output redirection."""
     for seg in segments:
         if seg.redirect_targets:
             return False
-        if seg.words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg.words[0]):
-            return False
         words, from_xargs, via_watch = _unwrapped(seg.words)
         if not words or from_xargs or via_watch:
+            return False
+        # An assignment anywhere before the command (`env LESSOPEN=… less`,
+        # `timeout 5 env X=y cat`) can change what a reader does.
+        prefix = seg.words[: len(seg.words) - len(words)]
+        if any(_ASSIGNMENT_RE.match(w) for w in prefix):
             return False
         if command_name(words[0]) not in _READ_ONLY_COMMANDS:
             return False
@@ -1247,16 +1255,37 @@ def _expand_nested(
         if script == _UNKNOWN_SCRIPT:
             unparsed.append(" ".join(seg.words))  # fail closed: coarse check
             continue
-        if not script:
-            continue
-        tokens = _shell_tokens(script) if depth < _MAX_NESTING else None
-        if tokens is None or _unhandled_redirect(tokens):
-            unparsed.append(script)
-            continue
-        inner, inner_unparsed = _expand_nested(_segments(tokens), depth + 1)
-        out.extend(inner)
-        unparsed.extend(inner_unparsed)
+        for text in (script, _watch_script(seg.words)):
+            if not text:
+                continue
+            tokens = _shell_tokens(text) if depth < _MAX_NESTING else None
+            if tokens is None or _unhandled_redirect(tokens):
+                unparsed.append(text)
+                continue
+            inner, inner_unparsed = _expand_nested(_segments(tokens), depth + 1)
+            out.extend(inner)
+            unparsed.extend(inner_unparsed)
     return out, unparsed
+
+
+_WATCH_EXEC_RE = re.compile(r"--exec|-[A-Za-z]*x[A-Za-z0-9.]*")
+
+
+def _watch_script(words: list[str]) -> str | None:
+    """The script ``watch`` hands to ``sh -c``: its command words, joined.
+
+    ``watch 'git push origin main'`` runs one quoted word as a script, so the
+    words are read again as one. ``watch -x``/``--exec`` runs them as argv
+    instead, which the plain parse already judges.
+    """
+    peeled, _, via_watch = _unwrapped(words)
+    if not via_watch or not peeled:
+        return None
+    prefix = words[: len(words) - len(peeled)]
+    last = max(i for i, w in enumerate(prefix) if command_name(w) == "watch")
+    if any(_WATCH_EXEC_RE.fullmatch(w) for w in prefix[last + 1:]):
+        return None
+    return " ".join(peeled)
 
 
 def _gh_segments(command: str) -> list[list[str]] | None:
@@ -1421,6 +1450,11 @@ def _git_segments_verdict(
         if name in _DIR_CHANGERS:
             shells.change(seg, name, peeled[1:], chdir)
             continue
+        watched = _watch_script(seg.words)
+        if watched and nesting < _MAX_NESTING:
+            verdict = _git_verdict(watched, None if chdir else here, protected, nesting + 1)
+            if verdict:
+                return verdict
         script = _nested_script(peeled)
         if script and script != _UNKNOWN_SCRIPT and nesting < _MAX_NESTING:
             verdict = _git_verdict(script, None if chdir else here, protected, nesting + 1)
@@ -1557,14 +1591,19 @@ def resolve(verdict: Verdict, call: ToolCall, env: dict[str, str]) -> Verdict:
     # authorization, so an explicit grant should suppress the prompt whether
     # the run is classified interactive or autonomous — a misclassification
     # must not defeat an authorization the user has already recorded.
-    if "infrastructure" in verdict.reason and "infra" in _session_auth_scopes(cwd):
-        return _ALLOW
+    reason = verdict.reason
+    if "infrastructure" in reason:
+        recorded = session_grant.grant(cwd)
+        if "infra" in recorded.scopes:
+            return _ALLOW
+        if recorded.ignored:
+            reason = f"{reason} {recorded.ignored}"
     if is_autonomous(env, call):
         who = "a subagent" if call.subagent else "MAVERICK_AUTONOMOUS=1"
         return Verdict(
             DENY,
-            f"{verdict.reason} (autonomous mode via {who}: denied — no user "
+            f"{reason} (autonomous mode via {who}: denied — no user "
             f"can consent to this call). {ESCALATION}",
         )
     # Interactive: surface the decision to the user.
-    return Verdict(ASK, f"{verdict.reason} {ESCALATION}")
+    return Verdict(ASK, f"{reason} {ESCALATION}")
