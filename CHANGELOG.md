@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with one `gh` call. Anything about a pull-request merge, creation or
   retarget the guard cannot read literally asks, including a `gh` behind a
   wrapper or shell keyword and earlier commands on the line that change the
-  environment, repository or branch. The guard also finds
+  environment, repository or branch. `maverick gh-app gh -- …` is judged
+  like plain `gh`, so the workflows' own merge step still runs; the
+  workflow skills now pass `--base` as a literal branch. The guard also finds
   `.maverick/config.json` by walking up to the repository (or worktree)
   root, so a session started in a subfolder uses the project's
   `protected_branches` rather than the defaults (dnh#1787).

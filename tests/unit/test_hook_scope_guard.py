@@ -818,6 +818,270 @@ class TestPullRequestBackstop:
         assert calls == []
 
 
+_DATA = Path(__file__).parent / "data"
+
+
+def _command_list(name: str) -> list[str]:
+    """Commands separated by ``====`` lines (multi-line commands allowed)."""
+    text = (_DATA / name).read_text()
+    return [c.strip("\n") for c in text.split("\n====\n") if c.strip("\n")]
+
+
+#: Benign forms that are deliberately not "allow with no lookup".
+_BENIGN_EXCEPTIONS = {
+    'gh pr merge "$PR" --merge': (scope_guard.ASK, 0),  # documented: use a literal selector
+    "gh pr merge 5 --squash": (scope_guard.ALLOW, 1),  # one lookup, unprotected base
+}
+
+
+class TestReviewerCorpus:
+    """The third review's benign and attack lists, kept as regression data."""
+
+    @pytest.mark.parametrize("command", _command_list("scope_guard_pr_benign.txt"))
+    def test_benign_forms_stay_quiet(self, guard, gh_base, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        calls = gh_base("develop")
+        decision, lookups = _BENIGN_EXCEPTIONS.get(command, (guard.ALLOW, 0))
+        assert guard.decide(_bash(command)).decision == decision, command
+        assert len(calls) == lookups, command
+
+    @pytest.mark.parametrize("command", _command_list("scope_guard_pr_attack.txt"))
+    def test_attack_forms_ask_then_deny(self, guard, gh_base, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        gh_base("main")
+        _asks_then_denies(guard, command)
+
+
+_URL = "https://github.com/o/r/pull/7"
+
+#: The gh commands Maverick's own skills and agents tell an agent to type
+#: (src/maverick/skills, src/maverick/agents), with placeholders filled in.
+_MAVERICK_GH_COMMANDS = [
+    f"uv run maverick gh-app gh -- pr merge {_URL} --disable-auto",
+    f"uv run maverick gh-app gh -- pr merge {_URL} --disable-auto || true",
+    f"uv run maverick gh-app gh -- pr review {_URL} --approve --body 'PASS'",
+    f"maverick gh-app gh -- pr review {_URL} --approve",
+    f"uv run maverick gh-app gh -- pr comment {_URL} --body-file c.md",
+    f"uv run maverick gh-app gh -- pr ready {_URL}",
+    f"uv run maverick gh-app gh -- pr view {_URL} --json body -q .body",
+    "uv run maverick gh-app gh -- issue create --title 'Docs drift from #12' "
+    "--label docs --body-file f.md",
+    'gh pr create --draft --base develop --head feat/12-x --title "feat: x (#12)" '
+    "--body \"$(cat <<'PR_EOF'\n## Summary\n- merge-safe\n\nCloses #12\nPR_EOF\n)\"",
+    "gh pr create --base develop --title t --body-file b.md",
+    "gh pr edit 12 --base develop",
+    f"gh pr edit {_URL} --add-label needs-human",
+    f"gh pr edit {_URL} --add-reviewer someone",
+    "gh pr checks 12",
+    f"gh pr diff {_URL}",
+    f"gh pr view {_URL} --json number,headRefOid,baseRefName,title,body,files",
+    "gh pr view feat/140-bootstrap-provider --json state -q .state",
+    "gh pr view --json state",
+    "gh pr list --json number,state,headRefName",
+    "gh pr ready 12",
+    "gh pr review 12 --approve",
+    "gh repo view --json nameWithOwner",
+    "gh run list --branch feat/12-x",
+    "gh run view 5 --log-failed",
+    "gh issue view 12 --json title,body,labels,assignees,milestone,comments,state",
+    "gh issue view $ISSUE --json state -q '.state'",
+    "gh issue list --label security-audit --state open --search 'src/app.py'",
+    "gh issue list -l merged-to-develop",
+    "gh issue edit 12 --add-label needs-human",
+    "gh issue close 12 --comment done",
+    "gh issue create --title t --body-file b.md",
+    "gh api repos/o/r/issues/comments/5 --jq .body",
+    "gh api \"repos/$REPO/issues/comments/$COMMENT_ID\" --jq '.body'",
+    "gh api repos/{owner}/{repo}/pulls/12/comments/34/replies -f body='fixed'",
+]
+
+#: Maverick's own merge commands: allowed into an unprotected base with one lookup.
+_MAVERICK_MERGES = [
+    f"uv run maverick gh-app gh -- pr merge {_URL} --auto --squash",
+    f"maverick gh-app gh -- pr merge {_URL} --auto --squash",
+    f"maverick gh-app gh pr merge {_URL} --squash",
+    "gh pr merge 12 --squash",
+]
+
+
+class TestMaverickOwnCommands:
+    @pytest.mark.parametrize("command", _MAVERICK_GH_COMMANDS)
+    def test_allowed_without_a_lookup(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+    @pytest.mark.parametrize("command", _MAVERICK_MERGES)
+    def test_merge_into_unprotected_base_allowed_with_one_lookup(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("command", _MAVERICK_MERGES)
+    def test_merge_into_protected_base_asks(self, guard, gh_base, command):
+        gh_base("main")
+        _asks_then_denies(guard, command)
+
+    def test_gh_app_lookup_resolves_the_same_pull_request(self, guard, gh_base):
+        calls = gh_base("develop")
+        guard.decide(_bash(f"uv run maverick gh-app gh -- pr merge {_URL} --auto --squash"))
+        assert calls == [
+            ["pr", "view", "--json", "baseRefName", "--jq", ".baseRefName", "--", _URL]
+        ]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "uv run maverick gh-app gh -- pr create --base main --title t --body b",
+            'uv run maverick gh-app gh -- pr merge "$PR_URL" --auto --squash',
+            "uv run maverick gh-app gh -- api -X PUT repos/o/r/pulls/1/merge",
+            "timeout 5 uv run maverick gh-app gh -- pr merge 1",
+        ],
+    )
+    def test_gh_app_forms_ask(self, guard, gh_base, command):
+        gh_base("main")
+        _asks_then_denies(guard, command)
+
+
+class TestApiRouting:
+    """Round 4: a non-literal endpoint asks only if it could reach a gated route."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'gh api -X POST "repos/o/r/statuses/$SHA" -f state=success -f context=story-gate',
+            'gh api -X POST "repos/$REPO/issues/$N/comments" -f body=hello',
+            'gh api -X POST "repos/$REPO/issues/$N/labels" -f "labels[]=bug"',
+            'gh api -X POST "repos/$OWNER/$NAME/issues/$N/comments" -f body=x',
+            'gh api -X POST "repos/$REPO/check-runs" -f name=x -f head_sha=y',
+            'gh api -X POST "repos/$REPO/releases" -f tag_name=v1',
+            'gh api -X POST "repos/$REPO/pulls/$N/comments" -f body=x',
+            'gh api -X POST "repos/$REPO/pulls/$N/reviews" -f event=COMMENT',
+            'gh api -X POST "repos/$REPO/pulls/$N/requested_reviewers" -f "reviewers[]=a"',
+            'gh api -X POST "user/repos" -f name=x',
+        ],
+    )
+    def test_routine_writes_allowed(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'gh api -X PUT "repos/$REPO/pulls/$N/merge"',
+            'gh api -X PUT "repos/o/r/pulls/$N/merge"',
+            'gh api -X PATCH "repos/o/r/pulls/$N" -f title=x',
+            'gh api -X POST "repos/$REPO/pulls" -f base=main -f head=x',
+            'gh api -X POST "repos/$REPO/$RESOURCE/1"',
+            'gh api -X PUT "repos/o/r/pulls/1/$TAIL"',
+            'gh api -X PUT "$ENDPOINT"',
+            'gh api -X POST "repos/$REPO"',
+            'gh api -X PUT "repos/$REPO/merges" -f base=develop',
+        ],
+    )
+    def test_open_gated_routes_ask(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "repos/o/r/pulls/1/%6Derge",
+            "repos/o/r/pulls/1/./merge",
+            "repos/o/r/issues/../pulls/1/merge",
+            "repos/o/r//pulls/1/merge",
+            "repos/o/r/issues/1%2F..%2F..%2Fpulls%2F1%2Fmerge",
+        ],
+    )
+    def test_encoded_or_dotted_endpoints_ask(self, guard, gh_base, endpoint):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, f"gh api -X PUT {endpoint}")
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("command", "answer", "decision", "lookups"),
+        [
+            ("gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=Zg== -f branch=main",
+             "develop", scope_guard.ASK, 0),
+            ("gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=Zg== -f branch=feat/x",
+             "main", scope_guard.ALLOW, 0),
+            ("gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=Zg==",
+             "main", scope_guard.ASK, 1),
+            ("gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=Zg==",
+             "develop", scope_guard.ALLOW, 1),
+            ("gh api -X DELETE repos/o/r/contents/a.txt -f message=m -f sha=1 -f branch=$B",
+             "develop", scope_guard.ASK, 0),
+            ("gh api -X PUT repos/o/r/contents/a.txt --input body.json",
+             "develop", scope_guard.ASK, 0),
+            ("gh api -X POST repos/o/r/merge-upstream -f branch=main", "develop", scope_guard.ASK, 0),
+            ("gh api -X POST repos/o/r/merge-upstream -f branch=feat/x", "main", scope_guard.ALLOW, 0),
+            ("gh api -X POST repos/o/r/merge-upstream", "develop", scope_guard.ASK, 0),
+        ],
+    )
+    def test_contents_and_merge_upstream(self, guard, gh_base, command, answer, decision, lookups):
+        calls = gh_base(answer)
+        assert guard.decide(_bash(command)).decision == decision, command
+        assert len(calls) == lookups, command
+
+    def test_contents_default_branch_lookup_names_the_repository(self, guard, gh_base):
+        calls = gh_base("develop")
+        guard.decide(_bash("gh api -X PUT repos/o/r/contents/a.txt -f message=m -f content=Zg=="))
+        assert calls == [
+            ["repo", "view", "o/r", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+        ]
+
+
+class TestUnparseableAndStaleContext:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr create --base main --title 'unbalanced",
+            "gh api -X POST repos/o/r/pulls/1/merge 'x",
+            "uv run maverick gh-app gh -- pr view 1 \"x",
+            "diff <(gh pr view 1) b",
+        ],
+    )
+    def test_unparseable_line_with_gh_asks(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    def test_unparseable_line_without_gh_is_not_this_rules_business(self, guard):
+        assert guard.decide(_bash("echo 'merge --base main")).decision == guard.ALLOW
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr checkout 5 && gh pr merge",
+            "gh repo clone o/r && gh pr merge feat-x",
+            "gh repo fork o/r && gh pr merge",
+            "git co feat/x && gh pr merge",
+            "git status && gh pr merge feat/x",
+            "uv run maverick gh-app gh -- pr view 1 && gh pr merge",
+        ],
+    )
+    def test_selector_less_merge_after_git_or_gh_asks(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr checkout 5 && gh pr merge 5",
+            f"git status && gh pr merge {_URL}",
+            "git push && gh pr merge '#5'",
+        ],
+    )
+    def test_literal_selector_still_resolves(self, guard, gh_base, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert len(calls) == 1
+
+
 class TestProjectConfigDiscovery:
     """dnh#1787: a session in a subfolder still reads the project's config."""
 

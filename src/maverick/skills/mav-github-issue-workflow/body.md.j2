@@ -141,11 +141,14 @@ uv run maverick task-progress set <repo> <issue> branch --branch "$BRANCH_NAME"
 
 ### Create PR Referencing the Issue
 
+Run `uv run maverick git-workflow pr-target` first and type the branch it
+prints as `--base`, literally: the scope guard asks (and denies in
+autonomous mode) when the base is a shell variable.
+
 ```bash
-PR_TARGET=$(uv run maverick git-workflow pr-target)
 git push -u origin $BRANCH
 
-gh pr create --base "$PR_TARGET" --title "<concise title>" --body "$(cat <<PR_EOF
+gh pr create --base <pr-target> --title "<concise title>" --body "$(cat <<PR_EOF
 ## Summary
 <1-3 bullet points>
 

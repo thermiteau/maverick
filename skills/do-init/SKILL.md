@@ -120,8 +120,10 @@ The earlier steps wrote a number of new and modified files. Commit them on a fre
 
 2. **Resolve base + branch.** Capture the current branch as the PR base:
    ```bash
-   base="$(git branch --show-current)"
+   git branch --show-current
    ```
+   Use the branch it prints as `<base>` below, typed literally: the scope
+   guard asks when `--base` is a shell variable.
    Choose a branch name `chore/maverick-init`. If a branch with that name already exists locally or on `origin`, abort and tell the user — a previous init attempt may be in-flight.
 
 3. **Create the branch and stage maverick paths only.**
@@ -145,7 +147,7 @@ The earlier steps wrote a number of new and modified files. Commit them on a fre
 5. **Push and open the PR**:
    ```bash
    git push -u origin chore/maverick-init
-   gh pr create --base "$base" \
+   gh pr create --base <base> \
        --title "chore: initialise Maverick" \
        --body "$(cat <<'EOF'
    ## Summary

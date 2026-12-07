@@ -272,7 +272,6 @@ _CHDIR_FLAG_RE = re.compile(r"^(-[A-Za-z]*[CD].*|--chdir(=.*)?)$")
 _ENV_BUILTINS = frozenset({"export", "declare", "typeset", "unset", "readonly", "local"})
 _SOURCING = frozenset({"source", ".", "eval"})
 _GH_STATE_PATHS = (["repo", "set-default"], ["auth", "switch"], ["auth", "login"], ["config", "set"])
-_BRANCH_SWITCHES = frozenset({"checkout", "switch", "worktree"})
 
 
 @dataclass
@@ -280,6 +279,8 @@ class _Taint:
     """What earlier commands on the line may have changed for the lookup."""
 
     env: bool = False
+    #: An earlier git or gh command: it may have changed the current branch
+    #: (checkout, switch, `gh pr checkout`, clone, a git alias).
     branch: bool = False
 
     def update(self, words: list[str], stripped: list[str]) -> None:
@@ -292,9 +293,12 @@ class _Taint:
             self.env = True
         elif name in _SOURCING:
             self.env = True
-        elif name == "gh" and _command_path(stripped[1:])[1][:2] in _GH_STATE_PATHS:
-            self.env = True
-        elif name == "git" and _BRANCH_SWITCHES & set(stripped[1:]):
+        call = _gh_call(stripped)
+        if call is not None:
+            self.branch = True
+            if _command_path(call[0])[1][:2] in _GH_STATE_PATHS:
+                self.env = True
+        elif name == "git":
             self.branch = True
 
 
@@ -342,6 +346,10 @@ _UNJUDGED = (
     "a gh command that may open, retarget or merge a pull request runs behind "
     "a wrapper, shell keyword or command substitution the guard does not "
     "parse, so it is treated as targeting a protected branch"
+)
+_UNPARSEABLE = (
+    "cannot parse this command, and it runs gh, so it is treated as opening, "
+    "retargeting or merging a pull request into a protected branch"
 )
 _GRAPHQL_MUTATION = (
     "gh api graphql runs a mutation that can merge, retarget or write a branch, "
@@ -403,10 +411,52 @@ def command_reason(
     """
     try:
         if segments is None:
-            return _raw_backstop(command)
+            return _UNPARSEABLE if _GH_TOKEN_RE.search(command) else None
         return _judge(command, segments, strip, cwd, protected, moves_dir)
     except Exception:
         return UNREADABLE
+
+
+def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
+    """The arguments of a gh invocation, and the index of its ``gh`` word.
+
+    Plain ``gh``, or Maverick's App wrapper ``[uv run] maverick gh-app gh
+    [--]``: it runs the same gh, in the same directory, with only
+    ``GH_TOKEN`` set to the App's, so the guard's own lookup (as the user)
+    resolves the same pull request.
+    """
+    if not stripped:
+        return None
+    if Path(stripped[0]).name == "gh":
+        return stripped[1:], 0
+    lead = 2 if stripped[:2] == ["uv", "run"] else 0
+    if (
+        len(stripped) > lead + 2
+        and Path(stripped[lead]).name == "maverick"
+        and stripped[lead + 1:lead + 3] == ["gh-app", "gh"]
+    ):
+        start = lead + 3
+        if stripped[start:start + 1] == ["--"]:
+            start += 1
+        return stripped[start:], lead + 2
+    return None
+
+
+#: Commands that run code given inline as an argument.
+_EXECUTOR_RE = re.compile(
+    r"^(python[\d.]*|node|nodejs|deno|bun|perl|ruby|php|lua|tclsh|pwsh|osascript"
+    r"|awk|gawk|mawk|ssh|su|parallel|script)$"
+)
+
+
+def _runs_hidden_gh(command: str, stripped: list[str]) -> bool:
+    """A command word in a variable, or inline code, that may run a gh merge."""
+    rest = " ".join(stripped[1:])
+    if re.search(r"[$`]", stripped[0]):
+        return bool(_GH_TOKEN_RE.search(command) and _MERGE_LIKE_RE.search(rest))
+    if _EXECUTOR_RE.match(Path(stripped[0]).name):
+        return any(_GH_AFTER_MERGE_RE.search(w) for w in stripped[1:])
+    return False
 
 
 def _raw_backstop(command: str) -> str | None:
@@ -428,14 +478,16 @@ def _judge(command, segments, strip, cwd, protected, moves_dir) -> str | None:
                 saw_gh = True
                 if re.search(r"\$\(|`", word) and _GH_AFTER_MERGE_RE.search(word):
                     return _UNJUDGED  # gh inside a command substitution
-        judged = bool(stripped) and Path(stripped[0]).name == "gh"
-        if judged:
-            prefix = words[: len(words) - len(stripped)]
-            ctx = _context(prefix, not moves_dir, taint)
-            why = _reason(stripped[1:], ctx, cwd, protected, lit)
+        call = _gh_call(stripped)
+        offset = len(words) - len(stripped)
+        if call is not None:
+            ctx = _context(words[:offset], not moves_dir, taint)
+            why = _reason(call[0], ctx, cwd, protected, lit)
             if why:
                 return why
-        command_word = len(words) - len(stripped) if judged else -1
+        command_word = offset + call[1] if call is not None else -1
+        if call is None and stripped and _runs_hidden_gh(command, stripped):
+            return _UNJUDGED
         for i, word in enumerate(words):
             if i != command_word and _BARE_GH_WORD_RE.match(word) and _MERGE_LIKE_RE.search(
                 " ".join(words[i + 1:])
@@ -555,11 +607,7 @@ def _create(head, parsed, ctx, cwd, protected, lit) -> str | None:
     if base is not None:
         return _base_reason("gh pr create", base, protected)
     # No --base: gh opens the pull request against the default branch.
-    if not ctx.lookup_allowed or not (ctx.known_dir or repo or "GH_REPO" in ctx.env):
-        return _unresolved("gh pr create")
-    query = ["repo", "view", *([repo] if repo else [])]
-    query += ["--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
-    return _base_reason("gh pr create", _gh_output(cwd, query, ctx.env), protected)
+    return _base_reason("gh pr create", _default_branch(ctx, cwd, repo), protected)
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +653,14 @@ def _field_value(parsed, keys, lit) -> tuple[str | None, bool]:
     return (values[0] if values else None), False
 
 
+#: ``repos/<o>/<r>/<resource>`` resources that can merge, retarget or write a
+#: branch. A literal resource outside this set is never gated.
+_RESOURCE_NAME_RE = re.compile(r"^[a-z][a-z_-]*$")
+_GATED_RESOURCES = frozenset({
+    "pulls", "merges", "merge-upstream", "git", "branches", "contents", "graphql",
+})
+
+
 def _api(head, parsed, ctx, cwd, protected, lit) -> str | None:
     if _key_flag_confusion(parsed):
         return UNREADABLE
@@ -615,36 +671,116 @@ def _api(head, parsed, ctx, cwd, protected, lit) -> str | None:
         return UNREADABLE
     if method == "GET":
         return None
-    if len(parsed.positionals) != 1 or not lit(parsed.positionals[0]):
+    if len(parsed.positionals) != 1:
         return UNREADABLE
-    endpoint = _normalise(parsed.positionals[0])
+    raw = parsed.positionals[0]
+    if "%" in raw:
+        return UNREADABLE  # percent-encoding can hide a gated path
+    endpoint = _normalise(raw)
     if endpoint is None:
         return UNREADABLE
     parts = endpoint.split("/")
-    if parts[-1] == "graphql":
+    if any(p in ("", ".", "..") for p in parts) or not lit(parts[0]):
+        return UNREADABLE
+    if parts == ["graphql"]:
         return _graphql(parsed, lit)
-    if len(parts) < 4 or parts[0] != "repos":
+    if parts[0] != "repos":
         return None
-    tail = parts[3:]
-    if tail[0] == "pulls" and len(tail) == 3 and tail[2] == "merge":
-        # A full URL keeps its host, so the lookup asks the same server.
-        original = re.split(r"[?#]", parsed.positionals[0], maxsplit=1)[0].rstrip("/")
-        target = original if "://" in original else endpoint
-        return _api_merge(target, head, parsed, ctx, cwd, protected, lit)
-    if tail[0] == "pulls" and len(tail) in (1, 2):
-        base, unreadable = _field_value(parsed, ("base", "base[]"), lit)
-        if unreadable or (base is None and len(tail) == 1):
+    # A non-literal owner may hold "owner/repo", moving the resource one
+    # segment left: judge every place the resource could be.
+    positions = [2, 3] if not lit(parts[1]) else [3]
+    candidates = [p for p in positions if p < len(parts)]
+    if not candidates:
+        return None if all(lit(p) for p in parts) else UNREADABLE
+    gated = [p for p in candidates if lit(parts[p]) and parts[p] in _GATED_RESOURCES]
+    if gated:
+        literal_repo = all(lit(p) for p in parts[1:3]) and gated[0] == 3
+        return _repo_route(parts[gated[0]:], parts[1:3] if literal_repo else None,
+                           raw, head, parsed, ctx, cwd, protected, lit)
+    if any(lit(parts[p]) and _RESOURCE_NAME_RE.match(parts[p]) for p in candidates):
+        return None  # a literal, ungated resource: issues, statuses, labels, …
+    return UNREADABLE
+
+
+def _repo_route(tail, repo, raw, head, parsed, ctx, cwd, protected, lit) -> str | None:
+    """One gated resource; *repo* is the literal ``[owner, repo]`` or None."""
+    resource, rest = tail[0], tail[1:]
+    if resource == "pulls":
+        if not rest:
+            base, unreadable = _field_value(parsed, ("base", "base[]"), lit)
+            if unreadable or base is None:
+                return UNREADABLE
+            return _base_reason("gh api …/pulls base=", base, protected)
+        if len(rest) == 1:
+            if not lit(rest[0]):
+                return UNREADABLE  # a non-literal number may hide "/merge"
+            base, unreadable = _field_value(parsed, ("base", "base[]"), lit)
+            if unreadable:
+                return UNREADABLE
+            return None if base is None else _base_reason("gh api …/pulls base=", base, protected)
+        if not all(lit(p) for p in rest[1:]):
             return UNREADABLE
-        return None if base is None else _base_reason("gh api …/pulls base=", base, protected)
-    if tail == ["merges"]:
+        if rest[1:] != ["merge"]:
+            return None  # comments, reviews, requested_reviewers: not a merge
+        if repo is None or not lit(rest[0]):
+            return _unresolved("gh api …/merge")
+        # A full URL keeps its host, so the lookup asks the same server.
+        original = re.split(r"[?#]", raw, maxsplit=1)[0].rstrip("/")
+        target = original if "://" in original else "/".join(["repos", *repo, *tail])
+        return _api_merge(target, head, parsed, ctx, cwd, protected, lit)
+    if not all(lit(p) for p in rest):
+        return UNREADABLE
+    if resource == "merges":
         return "gh api …/merges merges one branch into another without a pull request"
-    if tail[:2] == ["git", "refs"]:
-        return _api_ref(tail[2:], parsed, protected, lit)
-    if tail[0] == "branches" and len(tail) > 1:
-        names = {"/".join(tail[1:k]) for k in range(2, len(tail) + 1)}
+    if resource == "merge-upstream":
+        branch, unreadable = _field_value(parsed, ("branch",), lit)
+        if unreadable or branch is None:
+            return UNREADABLE
+        return _branch_reason(branch, protected)
+    if resource == "git":
+        return _api_ref(rest[1:], parsed, protected, lit) if rest[:1] == ["refs"] else None
+    if resource == "branches":
+        names = {"/".join(rest[:k]) for k in range(1, len(rest) + 1)}
         hit = sorted(names & set(protected))
-        return f"gh api writes to protected branch {hit[0]!r}" if hit else None
+        return _branch_reason(hit[0], protected) if hit else None
+    if resource == "contents":
+        return _api_contents(repo, head, parsed, ctx, cwd, protected, lit)
+    return UNREADABLE  # graphql under a repository: not a real route, ask
+
+
+def _branch_reason(branch: str, protected: tuple[str, ...]) -> str | None:
+    if branch in protected:
+        return f"gh api writes to protected branch {branch!r}"
     return None
+
+
+def _api_contents(repo, head, parsed, ctx, cwd, protected, lit) -> str | None:
+    """A file write commits to ``branch``, or to the default branch without one."""
+    branch, unreadable = _field_value(parsed, ("branch",), lit)
+    if unreadable:
+        return UNREADABLE
+    if branch is not None:
+        return _branch_reason(branch, protected)
+    hosts = head.values.get("hostname", []) + parsed.values.get("hostname", [])
+    if repo is None or len(set(hosts)) > 1 or any(not lit(h) or not _HOST_RE.match(h) for h in hosts):
+        return UNREADABLE
+    placeholders = any(_GH_PLACEHOLDER_RE.search(p) for p in repo)
+    if placeholders and hosts:
+        return UNREADABLE
+    spec = None if placeholders else "/".join([*hosts[-1:], *repo])
+    default = _default_branch(ctx, cwd, spec)
+    if default is None:
+        return _unresolved("gh api …/contents")
+    return _branch_reason(default, protected)
+
+
+def _default_branch(ctx: _Context, cwd: Path, repo: str | None) -> str | None:
+    """The repository's default branch with one gh call; None when unknowable."""
+    if not ctx.lookup_allowed or not (ctx.known_dir or repo or "GH_REPO" in ctx.env):
+        return None
+    query = ["repo", "view", *([repo] if repo else [])]
+    query += ["--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+    return _gh_output(cwd, query, ctx.env)
 
 
 def _api_ref(rest, parsed, protected, lit) -> str | None:
@@ -662,9 +798,7 @@ def _api_ref(rest, parsed, protected, lit) -> str | None:
             return UNREADABLE
     else:
         return None
-    if branch in protected:
-        return f"gh api writes to protected branch {branch!r}"
-    return None
+    return _branch_reason(branch, protected)
 
 
 def _graphql(parsed, lit) -> str | None:

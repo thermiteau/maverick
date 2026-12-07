@@ -540,8 +540,10 @@ its impact set.
    merged.
 3. Resolve the PR target from config:
    ```bash
-   PR_TARGET=$(uv run maverick git-workflow pr-target)
+   uv run maverick git-workflow pr-target
    ```
+   The scope guard asks (and denies in autonomous mode) when `--base` is a
+   shell variable, so type the branch the command printed, literally.
    Open the PR **as a draft**. Phases 8–10 still have gates to run, and
    an open, non-draft PR looks finished: a human can't tell "an agent is
    still working on this" from "ready for you", and GitHub will merge
@@ -560,7 +562,7 @@ its impact set.
    even after promotion (#56). Use `Refs #N` only for cross-references
    to *other* issues, never for the primary story:
    ```bash
-   gh pr create --draft --base "$PR_TARGET" --head <branch> \
+   gh pr create --draft --base <pr-target> --head <branch> \
        --title "<conventional title referencing #$ARGUMENTS>" \
        --body "$(cat <<'PR_EOF'
    ## Summary

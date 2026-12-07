@@ -159,7 +159,7 @@ develop (integration — carries -dev between releases)
 - **All work happens on short-lived branches** created from `$STORY_BASE` and PR'd back to `$PR_TARGET`.
 - **One branch per issue/task**. Do not combine unrelated work on a single branch.
 - **Release branches are ephemeral**. Created by the release script, deleted after the release PR merges.
-- **Always pass `--base $PR_TARGET`** explicitly when creating PRs via `gh pr create` — do not rely on the repository's default branch setting, which may differ from the PR target.
+- **Always pass `--base <pr-target>`** explicitly when creating PRs via `gh pr create` — do not rely on the repository's default branch setting, which may differ from the PR target. Type the branch `maverick git-workflow pr-target` printed, literally: the scope guard asks (and denies in autonomous mode) when `--base` or a merge's pull request is a shell variable.
 
 ## Branch Naming
 
