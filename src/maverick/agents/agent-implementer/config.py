@@ -8,9 +8,10 @@ from maverick.names import (
 CONFIG = AgentConfig(
     name=AGENT_IMPLEMENTER,
     description=(
-        "Implements one task, or one fix, of a story in its worktree: runs do-code,"
-        " verifies locally, commits and pushes, then returns a short structured summary."
-        " Dispatched by do-issue-solo once per task so that source files, test output"
+        "Implements one task (or a group of tasks, per the project's implementer.grouping"
+        " setting), or a round of fixes, of a story in its worktree: runs do-code,"
+        " verifies locally, commits and pushes, then returns a short structured summary"
+        " per task. Dispatched by do-issue-solo so that source files, test output"
         " and fix iterations never enter the story agent's context window."
     ),
     skills=[

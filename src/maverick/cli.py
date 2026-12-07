@@ -262,6 +262,20 @@ def main():
         "--json", action="store_true", help="Emit JSON instead of plain text"
     )
 
+    # Project workflow settings read by the story workflows (#185)
+    workflow_settings_parser = subparsers.add_parser(
+        "workflow-settings",
+        help="Print the effective workflow settings (merge, push, gate, implementer)",
+    )
+    workflow_settings_parser.add_argument(
+        "key",
+        nargs="?",
+        help="Dotted setting (e.g. git_workflow.merge_method); omit to list every one",
+    )
+    workflow_settings_parser.add_argument(
+        "--json", action="store_true", help="Emit JSON instead of plain text"
+    )
+
     # maverick hook — listed for --help only; main() dispatches it before parsing.
     subparsers.add_parser(
         "hook", help="Run a plugin hook handler on a runtime hook payload (stdin)"
@@ -349,6 +363,13 @@ def main():
         from maverick.agent_model_cli import effort_main as agent_effort_main
 
         _sys.exit(agent_effort_main(args))
+
+    elif args.command == "workflow-settings":
+        import sys as _sys
+
+        from maverick.workflow_settings_cli import main as workflow_settings_main
+
+        _sys.exit(workflow_settings_main(args))
 
     elif args.command == "preflight":
         import sys as _sys

@@ -30,6 +30,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from maverick.config import (
     CONFIG_DEFAULTS,
@@ -37,6 +38,11 @@ from maverick.config import (
     read_integration_status,
 )
 from maverick.version_check import check_cli_compatibility
+from maverick.workflow_settings import (
+    non_default_keys,
+    read_workflow_settings,
+    render_lines,
+)
 
 
 @dataclass(frozen=True)
@@ -112,6 +118,14 @@ PREREQS: dict[str, Prereqs] = {
         runtime=("cli_version_compatible",),
     ),
 }
+
+
+# Skills whose steps read the project's workflow settings (#185). Their
+# preflight reports the effective values, so a story's output shows what
+# it ran under.
+WORKFLOW_SKILLS: frozenset[str] = frozenset(
+    {"do-issue-solo", "do-issue-guided", "do-epic"}
+)
 
 
 # Bootstrap-class skills that produce the prerequisites and therefore must
@@ -250,6 +264,8 @@ class PreflightResult:
     missing_tools: list[str] = field(default_factory=list)
     failing_runtime: list[tuple[str, str]] = field(default_factory=list)
     unknown_skill: bool = False
+    workflow_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    non_default_settings: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -275,6 +291,10 @@ def evaluate(skill_name: str) -> PreflightResult:
 
     prereqs = PREREQS[skill_name]
     result = PreflightResult(skill=skill_name)
+
+    if skill_name in WORKFLOW_SKILLS:
+        result.workflow_settings = read_workflow_settings()
+        result.non_default_settings = non_default_keys(result.workflow_settings)
 
     if prereqs.flags:
         status = read_integration_status()
@@ -317,7 +337,7 @@ def render_human(result: PreflightResult) -> str:
         return "\n".join(lines)
 
     if result.passed:
-        return f"preflight: {result.skill} OK"
+        return "\n".join([f"preflight: {result.skill} OK", *_settings_lines(result)])
 
     lines.append(f"preflight: {result.skill} cannot run — prerequisites not met")
     if result.missing_flags:
@@ -340,3 +360,16 @@ def render_human(result: PreflightResult) -> str:
         for name, message in result.failing_runtime:
             lines.append(f"    - {name}: {message}")
     return "\n".join(lines)
+
+
+def _settings_lines(result: PreflightResult) -> list[str]:
+    """The effective workflow settings, ``*`` marking a non-default value."""
+    if not result.workflow_settings:
+        return []
+    changed = len(result.non_default_settings)
+    head = (
+        "Workflow settings (all defaults):"
+        if not changed
+        else f"Workflow settings ({changed} differ from the defaults, marked *):"
+    )
+    return [head, *(f"  {line}" for line in render_lines(result.workflow_settings))]

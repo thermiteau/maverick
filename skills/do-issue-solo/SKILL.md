@@ -33,7 +33,8 @@ pilot — the command ran before you read this):
 
 The check verifies: the project is initialised, the Maverick GitHub
 App is configured (`maverick gh-app status` reports `configured: true`),
-and required tools (`gh`, `git`, `uv`) are on PATH.
+and required tools (`gh`, `git`, `uv`) are on PATH. On success it also
+lists the project's workflow settings (see "Workflow settings" below).
 
 ## Before You Begin
 
@@ -78,6 +79,27 @@ you keep only what they return.
   its own definition (or yours). Only `model` and `effort` can be set per
   dispatch: an agent's turn cap and whether it loads the project's
   instructions are fixed in its definition.
+- **Workflow settings.** The preflight output lists the project's
+  workflow settings, with `*` marking each one the project changed. If
+  it does not (you ran preflight by hand and lost the output), print
+  them once:
+  ```bash
+  uv run maverick workflow-settings
+  ```
+  Use these values for the whole story; every phase that depends on one
+  names it and states both branches. Unset or default, the workflow is
+  exactly as written for the default branch. The commands among them
+  (`verification.gate_command`, `verification.gate_check_command`,
+  `verification.pre_pr_commands`) come from the project's own reviewed
+  config: run each as an ordinary Bash call from the worktree root, with
+  its output to a log as below. Never edit the config to change them.
+- **Every implementer dispatch carries the settings.** Each
+  agent-implementer dispatch, `task` or `fix` mode, from any
+  phase, passes **Grouping** (`implementer.grouping`) and
+  **Verification** (`verification.per_task`, and under `targeted` the
+  `verification.push_flags`). A `fix` dispatch without them would push
+  through the full hooks under `targeted`. Every "`fix` mode" below
+  means a dispatch with these values.
 - **Turn caps (the one rule; phases point here).** Each agent has a
   fixed cap on its turns. **The signal:** when an agent stops at its cap,
   the dispatch's result comes back marked as partial. That marking is the only thing that makes a
@@ -98,7 +120,16 @@ you keep only what they return.
      Tell the fresh agent what is already committed and which files are
      uncommitted, and narrow its job to what is left. This one
      re-dispatch replaces any retry the phase itself would make. It does
-     not add to it, and it does not count as a security fix round. For a
+     not add to it, and it does not count as a security fix round.
+     **A capped grouped implementer** returns no result blocks, so
+     recover its finished tasks from git first. Under `grouped`, each
+     task's commit subject ends `(#<issue>, task <n>)`; list them with
+     `git log --format='%H %s' origin/<story-base>..HEAD`. For each task
+     whose commit is there (push it first, as Phase 6 step 3 pushes, if
+     it is only local), run Phase 5 steps 3 to 5 (log the commit, check
+     the task off, check the heartbeat). Then re-dispatch only the tasks left, **one task per
+     dispatch**, never as the same group again: each of those is that
+     task's one re-dispatch. For a
      capped agent-github-issue-planner or
      agent-issue-analyst, first read the task-progress
      marker and the issue's existing design comment, task comment and
@@ -109,7 +140,8 @@ you keep only what they return.
      result applies: the code reviewer is FAIL and ejects (Phase 9); the
      security review, the implementer, the docs writer, the analyst and
      the planner halt the story and surface it to the user (a twice-capped
-     implementer means the task needs splitting).
+     single-task implementer means the task needs splitting; a capped
+     group is first answered with the smaller one-task dispatches above).
 - **Foreground only.** Every dispatch in this workflow runs in the
   foreground and you wait for its result. A story agent that ends its
   turn while a subagent runs in the background is never woken, and the
@@ -158,6 +190,13 @@ Before any other phase.
    epic, the session holds several claims at once and the marker is how
    the hooks know which story's report a dispatch belongs to. Without
    it, the dispatch is not recorded.
+
+   **Record the settings the story runs under** when any is marked `*`
+   (see "Workflow settings"), so the report shows them:
+   ```bash
+   uv run maverick report note --issue $ARGUMENTS --phase claimed \
+       --text "settings: <key=value for each one marked *>"
+   ```
 4. Start the heartbeat daemon. It refreshes the lease every
    `HEARTBEAT_INTERVAL_MINUTES` minutes for as long as you hold the
    claim and exits on its own when the claim is released:
@@ -293,13 +332,22 @@ checkout.
 **Push after every task, not at the end.** See
 `mav-durability-on-gh`.
 
-Each task is implemented by a **fresh agent-implementer
-subagent**, not in your own context. The implementer reads the code,
+Tasks are implemented by **fresh agent-implementer
+subagents**, not in your own context. The implementer reads the code,
 runs `/do-code`, verifies, commits and pushes; you keep
 only its summary and the per-task bookkeeping. Do not read the task's
 source files or its test output yourself.
 
-**For each task (sub-issue or checklist item), in order:**
+`implementer.grouping` decides how many tasks one implementer takes:
+
+- **`per_task`** (default): one dispatch per task.
+- **`grouped`**: one dispatch takes consecutive tasks in the same
+  package or area, at most `implementer.max_tasks` of them. Start a new
+  dispatch when the work moves to a different area, or when the cap is
+  reached. Each new agent starts with a fixed load of instructions and
+  tools, so fewer dispatches cost less.
+
+**For each dispatch, in task order:**
 
 Each step below is its own obligation. When the implementer returns in
 step 1, **do not stop** — continue with step 2. Its return is a
@@ -310,27 +358,38 @@ hand-back, not a task-complete signal (#106).
    - **Mode:** `task`
    - **Worktree path** and **branch** (from Phase 4)
    - **Repo** and **issue number:** `<repo>`, `$ARGUMENTS`
-   - **Task:** its number and text, exactly as the tasks comment or
-     sub-issue states it
+   - **Grouping** and **Verification**, as every implementer dispatch
+     carries them (see "Dispatching agents")
+   - **Task(s):** each task's number and text, in order, exactly as the
+     tasks comment or sub-issue states it (one task under `per_task`)
    - **Design comment ID:** `comments.design` from the task-progress marker
-   - **Files:** the files the plan names for this task
+   - **Files:** the files the plan names for these tasks
    - **Stacked on:** the sibling branch, if Phase 4 stacked the branch
    - `maverick-issue: $ARGUMENTS`
 
-   The agent-dispatch interval is recorded by the plugin hooks, and the
-   implementer closes the `skill-dispatch` interval its
-   `/do-code` call opened, so there is no `report end` for you
-   here.
-2. **Read the result block** (`## Implementer result`).
+   The agent's own instructions cover both groupings and both
+   verification modes, so the dispatch passes the values and adds no
+   override of its rules. The agent-dispatch interval is recorded by
+   the plugin hooks, and the implementer closes the `skill-dispatch`
+   interval its `/do-code` call opened, so there is no
+   `report end` for you here.
+2. **Read the result block** (`## Implementer result`). A grouped
+   dispatch returns one block per task it attempted, in order: run
+   steps 2 to 5 for each block in turn, and halt at the first block
+   that is not `status: done`. Tasks of the group it did not reach go
+   to the next dispatch once the halt is resolved.
    - `status: done` — continue with step 3.
    - **Output marked partial** (the implementer hit its turn cap): follow
-     "Turn caps" in "Dispatching agents". That takes precedence over the
-     next bullet, so do not also re-dispatch in `fix` mode. Record it
-     with the note below (`<status>` = `capped`).
+     "Turn caps" in "Dispatching agents" — for a grouped dispatch, that
+     means recovering the tasks it finished from `git log` and running
+     steps 3 and 4 for each before re-dispatching the rest one task at
+     a time. That takes precedence over the next bullet, so do not also
+     re-dispatch in `fix` mode. Record it with the note below
+     (`<status>` = `capped`).
    - `status: failure` or `blocked`, a missing result block, or
      `pushed: no` — halt the per-task loop (the implementer never
      commits red). Record it, then decide: re-dispatch once in `fix`
-     mode with the reported failure, or surface it to the user if the
+     mode (with the settings, see "Every implementer dispatch") with the reported failure, or surface it to the user if the
      cause is outside the issue's scope:
      ```bash
      uv run maverick report note --issue $ARGUMENTS --phase implement \
@@ -351,10 +410,21 @@ hand-back, not a task-complete signal (#106).
    reports not running, treat it as claim-lost: stop pushing, re-run the
    Phase 0 entry check before continuing.
 
-After the last task, run the full verification suite once more, output
-to a log and read back failures only (see "Dispatching agents"). If it
-fails, dispatch the implementer in `fix` mode with the failing lines
-only, handle its result as in Phase 5 step 2, then run the suite again.
+After the last task:
+
+1. **Project steps.** If `verification.pre_pr_commands` is set, run
+   each in order, output to a log. A non-zero exit, or output that asks
+   for a change, goes to the implementer in `fix` mode (with the settings, see "Every implementer dispatch") with the relevant
+   lines only. Where it asks for something this story rightly does not
+   need, put a one-line reason in the PR body draft instead. Empty (the
+   default): skip this step.
+2. **The gate.** If `verification.gate_command` is set, run it once,
+   output to a log, failures only: it is the project's full verification.
+   Unset (the default): run the full verification suite once more,
+   output to a log and read back failures only (see "Dispatching
+   agents"). Either way, if it fails, dispatch the implementer in `fix`
+   mode (with the settings, see "Every implementer dispatch") with the failing lines only, handle its result as in Phase 5
+   step 2, then run it again.
 
 **Checkpoint**: `uv run maverick task-progress set <repo> $ARGUMENTS implement`.
 
@@ -419,7 +489,9 @@ owner in step 4, not left as a PR note nobody acts on.
    caps" in "Dispatching agents" before step 3. Commit nothing from the
    capped writer until the fresh one has returned its three lists.
 3. Commit any doc changes with a `docs:` conventional commit and push
-   per the push-per-task rule. If a commit was made, log it so the
+   per the push-per-task rule (under `verification.per_task: targeted`,
+   `git push <push_flags> origin HEAD:refs/heads/<branch>`; under
+   `hooks`, a plain push through the hooks). If a commit was made, log it so the
    docs phase row gets its own sub-row in the report:
    ```bash
    SHA=$(git rev-parse HEAD)
@@ -499,9 +571,11 @@ its impact set.
    ```
 5. **Act on the verdict:**
    - **BLOCKING** — do not open the PR. Fix each BLOCKING finding by
-     dispatching agent-implementer in `fix` mode with that
-     finding only (severity, location, description, recommendation),
-     then handle its result as in Phase 5 steps 2–3 and re-run this phase
+     dispatching agent-implementer in `fix` mode (with the settings, see "Every implementer dispatch") with that
+     finding only (severity, location, description, recommendation);
+     under `implementer.grouping: grouped`, one `fix` dispatch takes all
+     of this round's findings together. Then handle its result as in
+     Phase 5 steps 2–3 and re-run this phase
      from step 1. If a finding cannot be fixed within the issue's
      scope (it needs an auth or infrastructure change the issue does not
      authorise, or a product decision), halt and surface the findings to
@@ -531,13 +605,20 @@ its impact set.
 
 ## Phase 8: Open PR + Monitor CI
 
-1. Pre-push verification per `mav-local-verification` — a final
-   green check before asking for review. Output to a log, failures only;
-   a failure goes to agent-implementer in `fix` mode, its result
-   handled as in Phase 5 step 2.
+1. Pre-push verification — a final green check before asking for
+   review. Output to a log, failures only; a failure goes to
+   agent-implementer in `fix` mode (with the settings, see "Every implementer dispatch"), its result handled as in
+   Phase 5 step 2.
+   - **Project steps:** if `verification.pre_pr_commands` is set and any
+     commit landed since they last ran (docs, security fixes), run them
+     again as Phase 5 does; otherwise they are already done.
+   - **The gate:** `verification.gate_command` unset (default): verify
+     per `mav-local-verification`. Set: if any commit landed
+     since the gate last passed, run it again as Phase 5 does; otherwise
+     it is already done.
 2. Stacked-PR retarget check per `mav-stacked-prs` if the branch
    stacks on a sibling. Retarget before opening the PR if the sibling is now
-   merged.
+   merged. Then push any unpushed commits as Phase 6 step 3 does.
 3. Resolve the PR target from config:
    ```bash
    PR_TARGET=$(uv run maverick git-workflow pr-target)
@@ -551,6 +632,7 @@ its impact set.
 
    The body **must** end with a literal `Closes #$ARGUMENTS`
    line (capitalised; not `Refs`, `Related to`, or any other phrasing).
+   Under the default `git_workflow.merge_method: squash`,
    `gh pr merge --squash` carries the PR body verbatim into the squash
    commit body; GitHub only auto-closes the linked issue when one of
    `Closes`/`Fixes`/`Resolves` appears in a commit on the default
@@ -579,7 +661,7 @@ its impact set.
    - Exit 5: checks failed — find the failing job and its failing lines
      per `mav-bp-cicd` (read the failures, not the whole
      log: `gh run view <run-id> --log-failed | tail -n 60`), dispatch
-     agent-implementer in `fix` mode with those lines only,
+     agent-implementer in `fix` mode (with the settings, see "Every implementer dispatch") with those lines only,
      handle its result as in Phase 5 steps 2–3, then re-run the wait.
    - Exit 3: timeout — investigate the stuck check (a required check
      that never reports blocks auto-merge too); report to the user if
@@ -634,11 +716,21 @@ the open PR, not a local-diff advisory loop.
 There is no fix-and-re-review loop. If the reviewer FAILs the PR, the
 next step is eject-to-human, not iterate.
 
-## Phase 10: Auto-merge (on PASS)
+## Phase 10: Merge (on PASS)
 
-1. **Verify the PR body still carries the closing keyword.** The body
-   becomes the squash commit body, and the closing keyword must survive
-   into the commit that lands on the default branch (#56). If the body
+Steps 3 to 5 read `verification.gate_check_command`,
+`git_workflow.app_approval`, `git_workflow.auto_merge`,
+`git_workflow.merge_method` and `git_workflow.merge_as`. The defaults
+(no gate check, App approval, auto-merge, squash, merged as the App) are
+the auto-merge path as written.
+
+1. **Verify the PR body still carries the closing keyword.** Under
+   `merge_method: squash` the body becomes the squash commit body, and
+   the closing keyword must survive into the commit that lands on the
+   default branch (#56). Under `merge` or `rebase` the body is not
+   copied into a commit; GitHub closes the issue from the PR's own
+   closing keyword when it merges into the default branch, so the
+   keyword must still be in the body at merge time. If the body
    was edited after Phase 8 — by a reviewer, by another subagent, or by
    a force-push — re-add the line before merging:
    ```bash
@@ -671,6 +763,13 @@ next step is eject-to-human, not iterate.
      regeneration;
    - the local branch has no unpushed commits, and its head is the
      commit Phases 8 and 9 checked.
+
+   **Gate check.** If `verification.gate_check_command` is set, run it
+   now, after the push (it may post a status on the pushed head that
+   the next command then reads). Exit 0 continues. A failure because
+   the code changed since the gate ran: run Phase 8 step 1 for the new
+   head, then the check again. Any other failure: the PR is not
+   settled; handle it as exit 5 below. Unset (the default): skip this.
 
    Then let the CLI confirm the pushed head has passed its checks and
    flip the PR:
@@ -713,14 +812,26 @@ next step is eject-to-human, not iterate.
    to those commits, because that PASS completed both stages. The
    commonest case is auto-merge stalling because branch protection
    requires the branch to be up to date with its base.
-4. The Maverick GitHub App posts the approval:
+4. **Approval.** `git_workflow.app_approval: true` (default): the
+   Maverick GitHub App posts the approval:
    ```bash
    uv run maverick gh-app gh -- pr review <pr-url> --approve \
        --body "Approved by agent-code-reviewer at $(date -u +%FT%TZ)"
    ```
-5. Enable auto-merge (squash):
+   `false`: the project requires no approval; skip this step.
+5. **Merge**, with `--<method>` being `git_workflow.merge_method`
+   (`--squash` by default, or `--merge`, `--rebase`), under the identity
+   `git_workflow.merge_as` names:
+   - `app` (default): through the Maverick GitHub App,
+     `uv run maverick gh-app gh -- pr merge …`, as written below.
+   - `user`: as the session's own `gh` login, the same command with
+     `gh pr merge …` in place of `uv run maverick gh-app gh -- pr merge …`
+     — for auto-merge, `gh pr merge <pr-url> --auto --<method>`; for a
+     direct merge, `gh pr merge <pr-url> --<method>`.
+
+   `git_workflow.auto_merge: true` (default) enables auto-merge:
    ```bash
-   uv run maverick gh-app gh -- pr merge <pr-url> --auto --squash
+   uv run maverick gh-app gh -- pr merge <pr-url> --auto --<method>
    ```
    The merge waits on whatever required status checks the project's
    branch protection enforces — typically lint, tests, build, and (if
@@ -728,8 +839,19 @@ next step is eject-to-human, not iterate.
    adopted) the CI-side re-run of agent-code-reviewer. If all required
    checks were already green, GitHub merges immediately; otherwise it
    merges when they pass.
+
+   `false` (auto-merge is off on the repository): merge directly, now
+   that step 3 has confirmed the checks:
+   ```bash
+   uv run maverick gh-app gh -- pr merge <pr-url> --<method>
+   ```
+   If GitHub refuses because a required check is still pending, wait
+   with `uv run maverick pr wait <repo> <pr-num> --checks --timeout 30m`
+   and run it once more; any other refusal is investigated as step 6's
+   timeout is.
 6. **Wait for the merge to land** with a bounded wait — cleanup steps
-   below assume the PR is no longer in flight:
+   below assume the PR is no longer in flight (after a direct merge it
+   returns at once):
    ```bash
    uv run maverick pr wait <repo> <pr-num> --timeout 30m
    ```
@@ -786,7 +908,8 @@ next step is eject-to-human, not iterate.
     SessionEnd hook does the release. Because the `complete` checkpoint
     landed first, this report already includes it.
 13. **Destroy the worktree — always the last step.** Leave the worktree
-    first, then remove it from the main checkout:
+    first, then remove it from the main checkout (the path Phase 4 step 4
+    noted; if it is lost, it is the first line of `git worktree list`):
     ```bash
     cd <main-checkout-path>
     uv run maverick worktree destroy <worktree-path>
@@ -827,6 +950,10 @@ next step is eject-to-human, not iterate.
    uv run maverick gh-app gh -- pr merge <pr-url> --disable-auto || true
    uv run maverick gh-app gh -- pr ready <pr-url>
    ```
+   Disable auto-merge with the command for the identity that enabled it
+   (`git_workflow.merge_as`): the App command above under `app`; under
+   `user`, `gh pr merge <pr-url> --disable-auto || true` **instead of**
+   the App's disable line (the `pr ready` line stays as written).
 3. Request human review on the PR:
    ```bash
    gh pr edit <pr-url> --add-reviewer <human-handle>
@@ -851,8 +978,25 @@ next step is eject-to-human, not iterate.
    Releasing also writes the workflow report (it prints `report: <path>`).
    If the release errors, generate it directly:
    `uv run maverick report generate <repo> $ARGUMENTS`.
-8. Do **not** destroy the worktree — the human may want to inspect it.
-   Log the worktree path so the user can find it.
+8. **The worktree**, per `worktree.on_eject`:
+   - `keep` (default): do **not** destroy the worktree — the human may
+     want to inspect it. Log the worktree path so the user can find it.
+   - `destroy`: the person picking the story up reads the PR and the
+     pushed branch, so remove it only once nothing would be lost. Commit
+     and push any remaining work and delete any untracked files copied
+     in for the story (environment files). Then check against the
+     remote, not a stale local ref: run `git fetch origin <branch>`, and
+     both `git status --porcelain` and `git log origin/<branch>..HEAD`
+     must print nothing, so every commit is on the remote. Then leave
+     the worktree for the main checkout (the path Phase 4 step 4 noted;
+     if it is lost, the first line of `git worktree list`) and remove it
+     without force, so git refuses one that still holds changes:
+     ```bash
+     cd <main-checkout-path>
+     uv run maverick worktree destroy --no-force <worktree-path>
+     ```
+     If either check prints anything you cannot push, or the destroy is
+     refused, keep the worktree and log its path as for `keep`.
 
 ## Follow-up Issues
 
@@ -883,11 +1027,18 @@ its own single issue.
 - **Never commit directly to the default branch.** All work flows through
   the feature branch → PR.
 - **Always use conventional commits** referencing `#$ARGUMENTS`.
+  Where the project's conventions ask for a `Co-Authored-By` trailer,
+  it names the model you are actually running as, taken from your own
+  system prompt, never a name copied from an example or a project doc.
+  Pass the same rule to every implementer.
 - **Push after every task.** Durability trumps CI-cost optimisation.
-- **Implementation runs in subagents.** Every task and every fix goes to
-  a fresh agent-implementer in the foreground. You keep its
+  How each push is verified is `verification.per_task`'s choice, not
+  whether it happens.
+- **Implementation runs in subagents.** Every task (or group of tasks,
+  under `implementer.grouping: grouped`) and every fix goes to a fresh
+  agent-implementer in the foreground. You keep its
   summary, never the code or the logs it read.
-- **Binary review.** PASS auto-merges; FAIL ejects. No fix loop.
+- **Binary review.** PASS merges (Phase 10); FAIL ejects. No fix loop.
 - **Draft until settled.** The PR is opened as a draft and marked ready
   only by Phase 10 step 3 or by an eject. Any later push to the branch
   first puts it back to draft with `maverick pr ready --undo`.

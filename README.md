@@ -166,6 +166,13 @@ With the plugin loaded, use skills directly in Claude Code:
 # Generate a project-specific implementation skill for one topic
 ```
 
+A project whose merge, push, gate or implementer rules differ from the
+defaults sets them as keys in `.maverick/config.json` (`git_workflow`,
+`verification`, `implementer`, `worktree`) rather than overriding the
+skills in prose: see
+[Project workflow settings](docs/do-issue-workflow.md#project-workflow-settings).
+`uv run maverick workflow-settings` prints the values in effect.
+
 Or skip the terminal entirely: copy
 `templates/github/claude-maverick.yml` into `.github/workflows/`, then
 label any issue `claude-do` and Maverick completes it on a GitHub-hosted

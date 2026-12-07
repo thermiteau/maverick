@@ -421,3 +421,68 @@ class TestCheckCliVersionCompatible:
         assert "v2.0.1" in msg
         assert "v3.1.2-dev" in msg
         assert "/maverick:do-install" in msg
+
+
+# ---------------------------------------------------------------------------
+# Workflow settings (#185)
+# ---------------------------------------------------------------------------
+
+
+class TestWorkflowSettingsReport:
+    """Workflow skills report the effective settings they will run under."""
+
+    def _stage(self, tmp_path: Path, monkeypatch, repo: dict):
+        from maverick import config
+
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / ".maverick"
+        cfg.mkdir()
+        (cfg / "config.json").write_text(json.dumps({"integration": {"init": True}, **repo}))
+        monkeypatch.setattr(config, "SYSTEM_CONFIG_FILE", tmp_path / "no-user-config.json")
+
+    def _evaluate(self, skill: str):
+        passing = {name: (lambda: (True, "")) for name in preflight.RUNTIME_CHECKS}
+        with patch.object(preflight.shutil, "which", return_value="/usr/bin/x"):
+            with patch.dict(preflight.RUNTIME_CHECKS, passing):
+                return preflight.evaluate(skill)
+
+    def test_defaults_reported_for_a_workflow_skill(self, tmp_path: Path, monkeypatch):
+        from maverick.workflow_settings import WORKFLOW_SETTING_DEFAULTS
+
+        self._stage(tmp_path, monkeypatch, {})
+        for skill in preflight.WORKFLOW_SKILLS:
+            result = self._evaluate(skill)
+            assert result.workflow_settings == WORKFLOW_SETTING_DEFAULTS
+            assert result.non_default_settings == []
+            text = preflight.render_human(result)
+            assert text.startswith(f"preflight: {skill} OK\nWorkflow settings (all defaults):")
+            assert "git_workflow.merge_method" in text
+
+    def test_non_defaults_marked(self, tmp_path: Path, monkeypatch):
+        self._stage(
+            tmp_path,
+            monkeypatch,
+            {"git_workflow": {"auto_merge": False}, "worktree": {"on_eject": "destroy"}},
+        )
+        result = self._evaluate("do-issue-solo")
+        assert result.non_default_settings == ["git_workflow.auto_merge", "worktree.on_eject"]
+        text = preflight.render_human(result)
+        assert "2 differ from the defaults, marked *" in text
+        assert any(
+            line.strip().startswith("worktree.on_eject") and line.endswith("destroy  *")
+            for line in text.splitlines()
+        )
+
+    def test_json_carries_settings(self, tmp_path: Path, monkeypatch, capsys):
+        self._stage(tmp_path, monkeypatch, {"implementer": {"grouping": "grouped"}})
+        with patch.object(preflight_cli, "evaluate", lambda skill: self._evaluate(skill)):
+            preflight_cli.main(Namespace(skill="do-epic", json=True))
+        data = json.loads(capsys.readouterr().out)
+        assert data["workflow_settings"]["implementer"]["grouping"] == "grouped"
+        assert data["non_default_settings"] == ["implementer.grouping"]
+
+    def test_other_skills_carry_no_settings(self, tmp_path: Path, monkeypatch):
+        self._stage(tmp_path, monkeypatch, {})
+        result = self._evaluate("do-upskill")
+        assert result.workflow_settings == {}
+        assert preflight.render_human(result) == "preflight: do-upskill OK"
