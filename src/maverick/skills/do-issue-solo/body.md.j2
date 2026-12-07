@@ -71,12 +71,33 @@ you keep only what they return.
   its own definition (or yours). Only `model` and `effort` can be set per
   dispatch: an agent's turn cap and whether it loads the project's
   instructions are fixed in its definition.
-- **Turn caps.** Each agent has a cap on its turns. An agent that stops
-  at the cap returns output marked partial, usually without its result
-  block. Treat that dispatch as `status: failure`, never as done, even if
-  its last words sound finished. For a reviewer it means no verdict:
-  dispatch a fresh one, and eject if the second also stops at the cap.
-  For {{ AGENTS.AGENT_IMPLEMENTER }}, see Phase 5 step 2.
+- **Turn caps (the one rule; phases point here).** Each agent has a
+  fixed cap on its turns. **The signal:** when an agent stops at its cap,
+  the dispatch's result comes back marked as partial. That marking is the only thing that makes a
+  dispatch "capped". A missing result block or verdict marker without
+  it is an ordinary missing result, and the phase's own rule applies
+  unchanged. If your {{ RUNTIME.NAME }} version does not mark partial output,
+  nothing counts as capped.
+  1. A capped dispatch is `status: failure`. It is never done, and it
+     never yields a result, verdict or finding, however finished its
+     last words sound.
+  2. Re-dispatch **once**: a fresh agent of the same kind, with the same
+     inputs, the same `model` and `effort`, and the same marker line.
+     Never resume the capped one. For a capped
+     {{ AGENTS.AGENT_IMPLEMENTER }} (`task` or `fix` mode) or
+     {{ AGENTS.AGENT_TECH_DOCS_WRITER }}, first look at what it left in
+     the worktree (`git status --short`,
+     `git log --oneline origin/<branch>..HEAD`). Pushed commits stand.
+     Tell the fresh agent what is already committed and which files are
+     uncommitted, and narrow its job to what is left. This one
+     re-dispatch replaces any retry the phase itself would make. It does
+     not add to it, and it does not count as a security fix round.
+  3. The re-dispatch never gets a cap retry of its own. If it is also
+     capped, or also returns no result, the phase's rule for a missing
+     result applies: the code reviewer is FAIL and ejects (Phase 9); the
+     security review, the implementer, the docs writer, the analyst and
+     the planner halt the story and surface it to the user (a twice-capped
+     implementer means the task needs splitting).
 - **Foreground only.** Every dispatch in this workflow runs in the
   foreground and you wait for its result. A story agent that ends its
   turn while a subagent runs in the background is never woken, and the
@@ -219,6 +240,9 @@ Run Phase 3 as a subagent.
 1. Dispatch the **{{ AGENTS.AGENT_GITHUB_ISSUE_PLANNER }}** agent with:
    - Issue number: `{{ ARGUMENTS }}`
    - Design comment ID from the task-progress marker (`comments.design`)
+   - The project's conventions for tasks and issues (labels, title
+     format, sub-issue templates) that the design relies on, quoted from
+     the project's instructions: the planner starts without them.
    - `maverick-issue: {{ ARGUMENTS }}`
 2. When the agent returns, verify the tasks landed durably —
    `uv run maverick task-progress read <repo> {{ ARGUMENTS }}` shows:
@@ -287,6 +311,10 @@ hand-back, not a task-complete signal (#106).
    here.
 2. **Read the result block** (`## Implementer result`).
    - `status: done` — continue with step 3.
+   - **Output marked partial** (the implementer hit its turn cap): follow
+     "Turn caps" in "Dispatching agents". That takes precedence over the
+     next bullet, so do not also re-dispatch in `fix` mode. Record it
+     with the note below (`<status>` = `capped`).
    - `status: failure` or `blocked`, a missing result block, or
      `pushed: no` — halt the per-task loop (the implementer never
      commits red). Record it, then decide: re-dispatch once in `fix`
@@ -296,17 +324,6 @@ hand-back, not a task-complete signal (#106).
      uv run maverick report note --issue {{ ARGUMENTS }} --phase implement \
          --text "task <n>: <status> — <one line from the result>"
      ```
-   - **Stopped at its turn cap** (output marked partial, no result
-     block): `status: failure`. It may have left work behind, so look
-     before deciding — in the worktree, `git status --short` and
-     `git log --oneline origin/<branch>..HEAD` and
-     `git log --oneline -3 origin/<branch>`. Commits it pushed stand.
-     Then either dispatch one fresh implementer in `task` mode for the
-     remainder (name what is already committed and what the uncommitted
-     files are, and narrow the task to what is left), or, if a second
-     implementer also stops at the cap, stop and surface it: the task is
-     too big for one dispatch and needs splitting. Never mark the task
-     done on a capped dispatch.
    - Anything under `unexpected:` that changes the plan or the scope:
      note it the same way, and carry follow-ups to "Follow-up Issues".
 3. **Log the commit** to the workflow report, from the result's `commit`
@@ -325,7 +342,7 @@ hand-back, not a task-complete signal (#106).
 After the last task, run the full verification suite once more, output
 to a log and read back failures only (see "Dispatching agents"). If it
 fails, dispatch the implementer in `fix` mode with the failing lines
-only, then run the suite again.
+only, handle its result as in Phase 5 step 2, then run the suite again.
 
 **Checkpoint**: `uv run maverick task-progress set <repo> {{ ARGUMENTS }} implement`.
 
@@ -385,6 +402,10 @@ owner in step 4, not left as a PR note nobody acts on.
        what is stale), other impacted docs not edited. Returning "no doc
        changes required" is a valid outcome and must be stated
        explicitly (not silently inferred).
+
+   If its output is marked partial (it hit its turn cap), follow "Turn
+   caps" in "Dispatching agents" before step 3. Commit nothing from the
+   capped writer until the fresh one has returned its three lists.
 3. Commit any doc changes with a `docs:` conventional commit and push
    per the push-per-task rule. If a commit was made, log it so the
    docs phase row gets its own sub-row in the report:
@@ -451,7 +472,13 @@ its impact set.
 3. **Parse the verdict from the marker line only.** The reply must end
    with exactly one `MAVERICK_SECURITY_VERDICT: PASS|FINDINGS|BLOCKING`
    line. Missing, ambiguous or repeated with conflicting values → treat
-   as BLOCKING.
+   as BLOCKING. **Exception:** if the output is marked partial (the
+   reviewer hit its turn cap), follow "Turn caps" in "Dispatching
+   agents" first. A capped review has no findings: it is not BLOCKING,
+   nothing goes to a fix-mode implementer, and it is not a round. Only a
+   re-dispatch that also has no marker falls back to this rule, and
+   because it has no finding to fix, step 5 halts and surfaces it to the
+   user.
 4. **Record the evidence** (verdict, files reviewed, checklist and
    checks counts, from the agent's JSON):
    ```bash
@@ -466,7 +493,8 @@ its impact set.
      from step 1. If a finding cannot be fixed within the issue's
      scope (it needs an auth or infrastructure change the issue does not
      authorise, or a product decision), halt and surface the findings to
-     the user verbatim.
+     the user verbatim. A BLOCKING that came from a missing marker has
+     no finding to fix: halt and surface it the same way.
    - **Round cap.** Count the BLOCKING rounds per file or mechanism
      (a sanitiser, a parser, a key scheme). After **two** rounds on the
      same one, stop refining it: a third finding there means
@@ -493,7 +521,8 @@ its impact set.
 
 1. Pre-push verification per `{{ SKILLS.MAV_LOCAL_VERIFICATION }}` — a final
    green check before asking for review. Output to a log, failures only;
-   a failure goes to {{ AGENTS.AGENT_IMPLEMENTER }} in `fix` mode.
+   a failure goes to {{ AGENTS.AGENT_IMPLEMENTER }} in `fix` mode, its result
+   handled as in Phase 5 step 2.
 2. Stacked-PR retarget check per `{{ SKILLS.MAV_STACKED_PRS }}` if the branch
    stacks on a sibling. Retarget before opening the PR if the sibling is now
    merged.
@@ -579,6 +608,11 @@ the open PR, not a local-diff advisory loop.
      conflicting values** — treat as FAIL and eject. Do not re-dispatch
      the reviewer to "get a cleaner answer", and never substitute your
      own reading of the review body for a missing marker.
+   - **Exception: output marked partial** (the reviewer hit its turn
+     cap). Follow "Turn caps" in "Dispatching agents": one fresh
+     reviewer. Its marker is the verdict. If it has no marker either,
+     the rule above applies: FAIL and eject. Without the partial marking
+     there is no exception.
 3. **Record the evidence:**
    ```bash
    uv run maverick report note --issue {{ ARGUMENTS }} --phase review        --text "verdict=<PASS|FAIL> <one-line reason>"

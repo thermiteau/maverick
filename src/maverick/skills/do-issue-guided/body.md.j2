@@ -27,13 +27,19 @@ State for this workflow lives in the `maverick-task-progress` marker on
 the issue (see {{ SKILLS.MAV_GITHUB_ISSUE_WORKFLOW }}); there is no local
 state file.
 
-**Turn caps.** Every agent this workflow dispatches has a cap on its
-turns. One that stops at the cap returns output marked partial, usually
-without its result or verdict. Treat it as `status: failure`, never as
-done: check what it left (the durable marker for the analyst and the
-planner, `git status` and `git log` in the branch for an implementing
-step), tell the user, and ask whether to dispatch a fresh agent for the
-remainder or stop. Per-project `effort` overrides come from
+**Turn caps.** Every agent this workflow dispatches has a fixed cap on
+its turns. When one stops at its cap, its result comes back
+marked as partial. That marking is the
+only signal: a missing result or verdict marker without it is handled by
+the phase's own rule. A capped dispatch is `status: failure`. It is never
+done, and it never yields a verdict or a finding, so a capped security
+review is not BLOCKING and sends nothing back to implementation. Check
+what it left (the task-progress marker for the analyst and the planner,
+`git status` and `git log` for an implementing step), tell the user, and
+ask whether to dispatch one fresh agent for the remainder or stop. If
+the fresh one is also capped, apply the phase's missing-result rule.
+
+**Effort.** Per-project `effort` overrides come from
 `uv run maverick agent-effort <agent>`: pass a non-empty result as the
 dispatch's `effort` parameter.
 
@@ -58,6 +64,9 @@ Run Phase 3 as a subagent to keep the main context window clean for implementati
 1. Dispatch the **{{ AGENTS.AGENT_GITHUB_ISSUE_PLANNER }}** agent with:
    - Issue number: `{{ ARGUMENTS }}`
    - Design comment ID from the task-progress marker (`comments.design`)
+   - The project's conventions for tasks and issues (labels, title
+     format, sub-issue templates) that the design relies on, quoted from
+     the project's instructions: the planner starts without them.
 2. When the agent returns, verify the tasks landed durably —
    `uv run maverick task-progress read <repo> {{ ARGUMENTS }}` shows:
    - If < 5 tasks: `comments.tasks` set to a comment ID

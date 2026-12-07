@@ -81,11 +81,16 @@ If the epic does not yet have a solution design:
 2. Dispatch `agent-github-issue-planner` — the planner will
    create child stories as sub-issues (per the ≥ 5-tasks threshold in
    `mav-create-tasks`).
-   Either agent can stop at its turn cap, returning output marked
-   partial without its result. Treat that as `status: failure`, not as
-   done: check the epic's task-progress marker for what landed, dispatch
-   one fresh agent for the rest, and stop with a `needs-human` note if
-   that one also stops at the cap.
+   Pass it the project's conventions for issues (labels, title format,
+   sub-issue templates) that the design relies on, quoted from the
+   project's instructions: the planner starts without them.
+   Either agent can stop at its turn cap: its result then comes back
+   marked as partial, and only that marking counts. Treat a
+   capped dispatch as `status: failure`, never as done. Check the epic's
+   task-progress marker for what landed, and dispatch one fresh agent
+   for the rest. That one gets no further retry: if it is also capped or
+   returns no result, stop with a `needs-human` note. Story agents apply
+   the same rule through `do-issue-solo` ("Turn caps").
 3. Extend the claim to cover every newly-created child story:
    `uv run maverick coord claim <repo> <child-issue>` for each.
 

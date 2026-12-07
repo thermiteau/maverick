@@ -256,7 +256,7 @@ Each agent's frontmatter sets `maxTurns`, and some set `effort` or `omitClaudeMd
 | `agent-github-issue-planner` | 30 | `low` | yes |
 | `agent-session-reviewer` | none | default | no |
 
-The caps sit above the 99th percentile of turns observed over about 2,250 dispatches on one project, so they bound a runaway rather than cut off a long task. An agent that stops at its cap returns output marked partial; the workflows treat that as `status: failure`, never as done. For an implementer, the story agent checks the worktree for partial work and dispatches one fresh implementer for the remainder, or stops if that one hits the cap too. The planner starts without the project's `CLAUDE.md`, because the design comment and its skills carry what it needs.
+The caps sit above the 99th percentile of turns observed over about 2,250 dispatches on one project, so they bound a runaway rather than cut off a long task. An agent that stops at its cap returns output marked partial; the workflows treat that as `status: failure`, never as done. For an implementer, the story agent checks the worktree for partial work and dispatches one fresh implementer for the remainder, or stops if that one hits the cap too. The planner starts without the project's `CLAUDE.md`, because the design comment and its skills carry most of what it needs. What it loses is the project's conventions for the issues it creates on the sub-issue path. Path-scoped rules still load when it reads matching files, so the workflows pass it any task or issue conventions the design relies on.
 
 A project can override **`effort`** per agent with an `agent_effort` map beside `agent_models`, in the same files and with the same layering and `inherit` rule:
 
@@ -271,7 +271,7 @@ A project can override **`effort`** per agent with an `agent_effort` map beside 
 
 Levels are `low`, `medium`, `high`, `xhigh` and `max`. Before each dispatch the workflow runs `maverick agent-effort` and passes a listed level as the dispatch's `effort` parameter, which takes precedence over the frontmatter (the `CLAUDE_CODE_EFFORT_LEVEL` environment variable beats both).
 
-**`maxTurns` and `omitClaudeMd` cannot be overridden per project.** A plugin's agent frontmatter is fixed when the plugin is built, and the Agent tool takes only `model` and `effort` per dispatch. A project that needs different values has two honest options: copy the agent into its own `.claude/agents/` under a different name and dispatch that, or raise the default here for everyone.
+**`maxTurns` and `omitClaudeMd` cannot be overridden per project.** A plugin's agent frontmatter is fixed when the plugin is built, and the Agent tool takes only `model` and `effort` per dispatch. A copy of an agent under another name in a project's `.claude/agents/` would not help, because the workflows dispatch Maverick's agents by their fixed names. A project that needs different values has to change the default in Maverick, for every project.
 
 ### Code review — binary gate
 
