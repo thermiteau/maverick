@@ -32,7 +32,10 @@ Decision model (open design decision #1 in the modernization plan):
 - Infrastructure edits are allowed in autonomous mode only when
   ``.maverick/session-auth.json`` records the ``infra`` scope, which
   ``maverick coord authorize`` writes after verifying the authorization on
-  the GitHub issue itself.
+  the GitHub issue itself, and only in a checkout of the repository and
+  issue it records (:mod:`.session_grant`, #204).
+- A subagent whose Maverick agent config declares ``writable_paths`` is
+  denied any write outside them (:mod:`.agent_writes`, #206).
 
 Shell commands are tokenized with :mod:`shlex`, so only real write
 targets count: redirect targets (``2>/dev/null`` and ``2>&1`` are not
@@ -72,7 +75,14 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from maverick.runtime_hooks import pr_guard, shell_shape, workflow_edit
+from maverick.runtime_hooks import (
+    agent_writes,
+    pr_guard,
+    session_grant,
+    shell_shape,
+    watch_shape,
+    workflow_edit,
+)
 from maverick.runtime_hooks.adapters import ToolCall
 from maverick.runtime_hooks.shell_shape import command_name
 
@@ -91,6 +101,9 @@ class Verdict:
     reason: str = ""
     # True when the rule must deny even in interactive sessions (production).
     always_deny: bool = False
+    #: The infrastructure paths written, relative to the call's cwd, when
+    #: they are known; a recorded grant must cover the checkout of each (#204).
+    paths: tuple[str, ...] = ()
 
 
 _ALLOW = Verdict(ALLOW)
@@ -212,14 +225,6 @@ def is_autonomous(env: dict[str, str], call: ToolCall | None = None) -> bool:
     if env.get("MAVERICK_AUTONOMOUS") == "1":
         return True
     return bool(call is not None and call.subagent)
-
-
-def _session_auth_scopes(cwd: Path) -> set[str]:
-    try:
-        raw = json.loads((cwd / SESSION_AUTH_REL).read_text())
-        return {str(s) for s in raw.get("scopes", [])}
-    except (OSError, json.JSONDecodeError, AttributeError):
-        return set()
 
 
 # ---------------------------------------------------------------------------
@@ -893,6 +898,13 @@ def decide(call: ToolCall) -> Verdict:
                 "authorize`, which verifies authorization on the GitHub issue.",
                 always_deny=True,
             )
+        # A subagent writing outside its declared writable_paths (#206). It is
+        # always a subagent, so ASK would deny too; always_deny keeps the
+        # consent and `coord authorize` advice, which cannot unlock it, out
+        # of the reason.
+        outside = agent_writes.refusal(call.caller, path, cwd) if call.caller else None
+        if outside:
+            return Verdict(DENY, outside, always_deny=True)
         if _is_guard_config(path):
             return Verdict(ASK, _GUARD_CONFIG_ASK)
         if _is_infra_path(path):
@@ -903,6 +915,7 @@ def decide(call: ToolCall) -> Verdict:
                 ASK,
                 f"{path} is infrastructure (CI/CD, containers, IaC) — "
                 f"explicit authorization required. {why + ' ' if why else ''}{INFRA_COVERAGE}",
+                paths=(path,),
             )
         return _ALLOW
 
@@ -1145,15 +1158,21 @@ def _is_opaque(segments: list[_Segment]) -> bool:
     return False
 
 
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
 def _only_plain_reads(segments: list[_Segment]) -> bool:
     """Every simple command is a known reader with no output redirection."""
     for seg in segments:
         if seg.redirect_targets:
             return False
-        if seg.words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg.words[0]):
-            return False
         words, from_xargs, via_watch = _unwrapped(seg.words)
         if not words or from_xargs or via_watch:
+            return False
+        # An assignment anywhere before the command (`env LESSOPEN=… less`,
+        # `timeout 5 env X=y cat`) can change what a reader does.
+        prefix = seg.words[: len(seg.words) - len(words)]
+        if any(_ASSIGNMENT_RE.match(w) for w in prefix):
             return False
         if command_name(words[0]) not in _READ_ONLY_COMMANDS:
             return False
@@ -1250,16 +1269,35 @@ def _expand_nested(
         if script == _UNKNOWN_SCRIPT:
             unparsed.append(" ".join(seg.words))  # fail closed: coarse check
             continue
-        if not script:
-            continue
-        tokens = _shell_tokens(script) if depth < _MAX_NESTING else None
-        if tokens is None or _unhandled_redirect(tokens):
-            unparsed.append(script)
-            continue
-        inner, inner_unparsed = _expand_nested(_segments(tokens), depth + 1)
-        out.extend(inner)
-        unparsed.extend(inner_unparsed)
+        for text in (script, *_watch_scripts(seg.words)):
+            if not text:
+                continue
+            tokens = _shell_tokens(text) if depth < _MAX_NESTING else None
+            if tokens is None or _unhandled_redirect(tokens):
+                unparsed.append(text)
+                continue
+            inner, inner_unparsed = _expand_nested(_segments(tokens), depth + 1)
+            out.extend(inner)
+            unparsed.extend(inner_unparsed)
     return out, unparsed
+
+
+def _watched(words: list[str]) -> watch_shape.Watched | None:
+    """What the last ``watch`` wrapping *words* runs, or None without one."""
+    peeled, _, via_watch = _unwrapped(words)
+    if not via_watch:
+        return None
+    prefix = words[: len(words) - len(peeled)]
+    last = max(i for i, w in enumerate(prefix) if command_name(w) == "watch")
+    return watch_shape.parse(words[last + 1:])
+
+
+def _watch_scripts(words: list[str]) -> list[str]:
+    """The script ``watch`` runs, read again as a shell reads it (``watch
+    'git push origin main'``); none when it cannot be read."""
+    watched = _watched(words)
+    text = watch_shape.script(watched) if watched else None
+    return [text] if text else []
 
 
 def _gh_segments(command: str) -> list[list[str]] | None:
@@ -1424,6 +1462,14 @@ def _git_segments_verdict(
         if name in _DIR_CHANGERS:
             shells.change(seg, name, peeled[1:], chdir)
             continue
+        watched = _watched(seg.words)
+        unread = watch_shape.unread_reason(watched) if watched else None
+        if unread:
+            return Verdict(ASK, unread)
+        for text in _watch_scripts(seg.words) if nesting < _MAX_NESTING else ():
+            verdict = _git_verdict(text, None if chdir else here, protected, nesting + 1)
+            if verdict:
+                return verdict
         script = _nested_script(peeled)
         if script and script != _UNKNOWN_SCRIPT and nesting < _MAX_NESTING:
             verdict = _git_verdict(script, None if chdir else here, protected, nesting + 1)
@@ -1494,6 +1540,7 @@ def _shell_verdict(
     verdict = _gh_verdict(command, cwd, protected, _moves_dir(segments))
     if verdict:
         return verdict
+    infra: list[str] = []
     for seg in writers:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
@@ -1503,10 +1550,29 @@ def _shell_verdict(
                     f"it may be infrastructure — explicit authorization required. "
                     f"{INFRA_COVERAGE}",
                 )
-            for target in _brace_expand(raw):
-                if _is_infra_path(target):
-                    return _infra_write_verdict(target)
-    return None
+            infra += [t for t in _brace_expand(raw) if _is_infra_path(t)]
+    if not infra:
+        return None
+    verdict = _infra_write_verdict(infra[0])
+    # Where a target is relative to a directory the line moves to, the grant
+    # is judged against the cwd's checkout instead.
+    if not _dir_unknown(writers) and not any(re.search(r"[$`~*?\[]", t) for t in infra):
+        verdict.paths = tuple(dict.fromkeys(infra))
+    return verdict
+
+
+def _dir_unknown(segments: list[_Segment]) -> bool:
+    """A command on the line runs somewhere other than the call's cwd."""
+    for seg in segments:
+        words, _, chdir = _peeled(seg)
+        if chdir or (words and command_name(words[0]) in _DIR_CHANGERS):
+            return True
+        if words and command_name(words[0]) == "git" and any(
+            w == "-C" or w.startswith("--git-dir") or w.startswith("--work-tree")
+            for w in words[1:]
+        ):
+            return True
+    return False
 
 
 def _coarse_shell_verdict(
@@ -1560,14 +1626,19 @@ def resolve(verdict: Verdict, call: ToolCall, env: dict[str, str]) -> Verdict:
     # authorization, so an explicit grant should suppress the prompt whether
     # the run is classified interactive or autonomous — a misclassification
     # must not defeat an authorization the user has already recorded.
-    if "infrastructure" in verdict.reason and "infra" in _session_auth_scopes(cwd):
-        return _ALLOW
+    reason = verdict.reason
+    if "infrastructure" in reason:
+        recorded = session_grant.grant(cwd, verdict.paths)
+        if "infra" in recorded.scopes:
+            return _ALLOW
+        if recorded.ignored:
+            reason = f"{reason} {recorded.ignored}"
     if is_autonomous(env, call):
         who = "a subagent" if call.subagent else "MAVERICK_AUTONOMOUS=1"
         return Verdict(
             DENY,
-            f"{verdict.reason} (autonomous mode via {who}: denied — no user "
+            f"{reason} (autonomous mode via {who}: denied — no user "
             f"can consent to this call). {ESCALATION}",
         )
     # Interactive: surface the decision to the user.
-    return Verdict(ASK, f"{verdict.reason} {ESCALATION}")
+    return Verdict(ASK, f"{reason} {ESCALATION}")

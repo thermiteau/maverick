@@ -108,3 +108,42 @@ def gh_base(monkeypatch):
         return calls
 
     return install
+
+
+@pytest.fixture(autouse=True)
+def _fresh_grant_lookups():
+    """The grant look-up is memoised per hook run; each test is a new run."""
+    from maverick.runtime_hooks import session_grant
+
+    caches = (session_grant.grant, session_grant._origin_repo, session_grant._checkout_issue)
+    for cached in caches:
+        cached.cache_clear()
+    yield
+    for cached in caches:
+        cached.cache_clear()
+
+
+def _git(cwd, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+@pytest.fixture
+def story_checkout(tmp_path):
+    """Make a git checkout whose origin and branch name a repo and issue.
+
+    ``story_checkout(repo="o/r", branch="feat/1-x", path=None)`` returns the
+    checkout's path; *path* defaults to ``tmp_path``. ``repo=None`` leaves
+    the checkout without an origin.
+    """
+
+    def make(repo: str | None = "o/r", branch: str | None = "feat/1-x", path=None):
+        root = path or tmp_path
+        root.mkdir(parents=True, exist_ok=True)
+        _git(root, "init", "-q", "-b", branch or "main")
+        if repo is not None:
+            _git(root, "remote", "add", "origin", f"https://github.com/{repo}.git")
+        return root
+
+    return make
