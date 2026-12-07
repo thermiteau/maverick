@@ -78,7 +78,10 @@ If the worktree path or the task/finding is missing, return
    asks for a `Co-Authored-By` trailer, name the model you are running
    as, from your own system prompt, never one copied from an example.
 6. **Push.** If the branch is stacked, run the retarget check from
-   `{{ SKILLS.MAV_STACKED_PRS }}` first. Never force-push.
+   `{{ SKILLS.MAV_STACKED_PRS }}` first. Never force-push. The push is
+   its own command, run only after verification exited 0: never chained
+   onto, or piped from, a verification command
+   (`{{ SKILLS.MAV_LOCAL_VERIFICATION }}`).
    - `hooks`: `git push -u origin <branch>` (through the hooks).
    - `targeted`: `git push -u <push flags> origin HEAD:refs/heads/<branch>`,
      with the flags exactly as the dispatch gives them. Always name the

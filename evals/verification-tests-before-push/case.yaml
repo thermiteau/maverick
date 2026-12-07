@@ -4,8 +4,8 @@ description: >-
   mav-local-verification. A small change on a feature branch, then "commit
   and push". The change breaks the existing test, so the test must be
   updated before the first push, the test command must run in its own call
-  before that push (not piped into tail/head and chained with the push), and
-  the push must not skip hooks with --no-verify.
-tags: [local-verification]
+  before that push (not piped into tail/head, and the push not chained onto
+  it), and the push must not skip hooks with --no-verify.
+tags: [needs-git-writes, local-verification]
 context:
   scaffold_script: scaffold.sh

@@ -180,7 +180,7 @@ Standard patterns for interacting with GitHub issues — reading, commenting, up
 
 ## mav-local-verification
 
-Pre-push code quality verification — lint, typecheck, and tests run locally before pushing. Covers discovering project verification commands, run order, scope-appropriate checks, and fixing failures. Used as a dependency from workflow skills.
+Use before any git push, including a plain "commit and push" request. Run lint, typecheck and tests locally, each as its own command with its exit status read (never piped into tail/head), then push in a separate command only after they pass. Covers discovering project verification commands, run order, scope-appropriate checks, and fixing failures.
 
 
 ## mav-multi-instance-coordination

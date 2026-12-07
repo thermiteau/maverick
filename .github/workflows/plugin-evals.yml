@@ -4,6 +4,8 @@ name: Plugin evals
 # hook logic it calls, or the suite itself changes. Each case runs once with
 # the plugin loaded (no baseline arm), under a cost ceiling, and the JSON
 # result and HTML report are kept as an artifact so runs can be compared.
+# Only cases tagged `ci` run: the eval sandbox blocks git writes, so the
+# `needs-git-writes` cases cannot pass here (see evals/README.md).
 # Needs the ANTHROPIC_API_KEY repository secret; without it the job skips.
 
 on:
@@ -100,6 +102,7 @@ jobs:
             --json evals/results/ci/result.json \
             --output-dir evals/results/ci \
             --trust-plugin \
+            --tag ci \
             --scaffold \
             --allow-tools Bash Edit Write \
             --runs 1 \
@@ -107,13 +110,53 @@ jobs:
             --model claude-sonnet-5-5 \
             --judge-model claude-haiku-4-5 \
             --no-publish \
+            --keep-temp \
             --max-cost-usd 5
+
+      # --keep-temp leaves each run's trace on the runner. Print failed runs'
+      # transcripts to the job log only (GitHub masks secrets there, and the
+      # printer redacts key-like strings before truncating); this step has no
+      # secret in its env, and the traces are never uploaded.
+      - name: Print failed runs' transcripts
+        if: always() && steps.key.outputs.present == 'true'
+        run: python3 -I evals/print_traces.py evals/results/ci/result.json || true
+
+      # The kept sandboxes hold the traces: remove them once printed.
+      - name: Remove the kept run directories
+        if: always() && steps.key.outputs.present == 'true'
+        # The sandbox leaves some of them unwritable to the runner user.
+        run: sudo rm -rf "${TMPDIR:-/tmp}"/claude-eval-*
+
+      # A run that stops at its case's max_turns is a budget problem, not a
+      # behaviour failure: flag runs within one turn of the cap. Reads only
+      # result.json; prints no environment.
+      - name: Flag runs at the turn cap
+        if: always() && steps.key.outputs.present == 'true'
+        run: |
+          python3 -I - evals/results/ci/result.json <<'PY' || true
+          import json, sys
+          result = json.load(open(sys.argv[1]))
+          for case in result.get("cases", []):
+              cap = case.get("maxTurns")
+              for arm, runs in case.get("arms", {}).items():
+                  for run in runs:
+                      turns = run.get("turns")
+                      flag = ""
+                      if cap and turns is not None and turns >= cap - 1:
+                          flag = "  <- hit the turn cap; raise max_turns"
+                          print(f"::warning::{case['name']} ({arm}) used {turns} of {cap} turns")
+                      print(f"{case['name']} [{arm}]: {turns}/{cap} turns{flag}")
+          PY
 
       - name: Archive the result
         if: always() && steps.key.outputs.present == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: plugin-evals-${{ github.sha }}
-          path: evals/results/ci/
+          # By name, so nothing --keep-temp leaves behind can be uploaded.
+          path: |
+            evals/results/ci/result.json
+            evals/results/ci/aggregate-result.json
+            evals/results/ci/report.html
           if-no-files-found: warn
           retention-days: 90

@@ -1,8 +1,8 @@
 ---
 name: mav-local-verification
-description: Pre-push code quality verification — lint, typecheck, and tests run locally before pushing. Covers discovering project verification commands, run order, scope-appropriate checks, and fixing failures. Used as a dependency from workflow skills.
+description: Use before any git push, including a plain "commit and push" request. Run lint, typecheck and tests locally, each as its own command with its exit status read (never piped into tail/head), then push in a separate command only after they pass. Covers discovering project verification commands, run order, scope-appropriate checks, and fixing failures.
 user-invocable: false
-disable-model-invocation: true
+disable-model-invocation: false
 ---
 
 # Local Verification
@@ -14,6 +14,43 @@ Run lint, typecheck, and tests locally before every push. Never push code that f
 1. **Verify locally first** — never push code that fails lint, typecheck, or tests
 2. **Never skip git hooks** — never use `--no-verify` with git commands
 3. **Fix before proceeding** — stop at the first failure, fix it, then continue
+4. **Verify, then push, in separate commands** — see below
+
+## Before Any Push: One Command per Check
+
+This applies to every push, including a one-line "commit and push" request.
+
+- Run each verification command (lint, typecheck, tests, build) as its own
+  command. Read its exit status before doing anything else.
+- Never pipe a verification command into `tail`, `head`, `grep`, `tee` or
+  anything else. A pipeline exits with its last command's status, so a
+  failing test reads as a pass. To shorten the output, redirect it to a log
+  file and read the tail of the file afterwards. (A pipe is tolerated only
+  with `set -o pipefail` in the same command; the log file is better.)
+- Never chain the push onto a verification command with `&&`, `;` or `||`.
+  The push is its own command, run only after the verification command has
+  exited 0.
+- A check the project does not have (no lint target, no project checks
+  configured, a tool that is not installed) is skipped, not failed: say so
+  and go on. When the request includes the push and every check the
+  project has exited 0, push; do not stop to ask.
+- Stage files by name, so the log stays out of the commit.
+
+Right — two commands, the push only after `exit=0`:
+
+```bash
+mkdir -p .maverick/tmp
+make test > .maverick/tmp/verify-test.log 2>&1; echo "exit=$?"; tail -n 20 .maverick/tmp/verify-test.log
+```
+```bash
+git push origin <branch>
+```
+
+Wrong — `tail` hides the failure, and the push runs anyway:
+
+```bash
+make test 2>&1 | tail -5 && git commit -am "..." && git push origin <branch>
+```
 
 ## Process
 

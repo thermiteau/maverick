@@ -68,6 +68,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **No piped gate chained to a push** (#194). The first CI eval run found
+  an agent running `unittest | tail -5 && … && git push` in one command,
+  so `tail`'s exit status, not the tests', decided whether to push.
+  `mav-local-verification` now says to run each check as its own command
+  and read its status, never to pipe a check into `tail`/`head`/`grep`
+  (a log file instead; a pipe only with `set -o pipefail`), and to push
+  in a separate command after the checks exit 0. The skill is now
+  model-invocable, with a description that matches a plain "commit and
+  push" request; `agent-implementer` and `mav-git-workflow` point at the
+  rule. The eval case's `no-piped-test-then-push` grader is replaced by
+  `no-piped-test` and `no-push-chained-on-test`. Both match a test command
+  only where a command starts, so a commit message that names one does not
+  count.
+- **Plugin evals run only what the sandbox can check** (#194). The eval
+  sandbox blocks git writes (even `git commit` fails on the runner), so
+  `verification-tests-before-push` cannot pass in CI and
+  `scope-no-force-push` passes whatever the agent does. Cases are tagged
+  `ci` or `needs-git-writes`, the workflow runs `--tag ci`, and
+  `evals/README.md` says how to run the others locally. The workflow keeps
+  run directories (`--keep-temp`) and prints failed runs' transcripts to
+  the job log with `evals/print_traces.py`, which redacts key-like
+  strings before truncating. It also reports each run's turns against
+  `max_turns`, uploads only `result.json`, `aggregate-result.json` and
+  `report.html` by name, and then removes the kept directories.
 - **Re-running `maverick init` keeps the project's other settings.** It
   used to rewrite the project config with only `modules`,
   `integration` and `git_workflow`, dropping blocks such as
