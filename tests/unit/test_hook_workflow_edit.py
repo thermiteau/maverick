@@ -1083,3 +1083,104 @@ class TestLinkedWorktree:
         _configure(main, STEPS)
         call = self._call(main, tree / ".github/workflows/x.yml")
         assert scope_guard.decide(call).decision == scope_guard.ALLOW
+
+    def _forged(self, main: Path, tmp_path: Path, name: str) -> Path:
+        forged = tmp_path / "forged"
+        (forged / ".github" / "workflows").mkdir(parents=True)
+        (forged / ".github" / "workflows" / "x.yml").write_text(CI)
+        (forged / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / name}\n")
+        return forged
+
+    def test_hand_written_git_file_pointing_at_an_existing_worktree_asks(
+        self, main_and_worktree, tmp_path
+    ):
+        main, _ = main_and_worktree
+        forged = self._forged(main, tmp_path, "7")
+        assert not _judge(self._call(main, forged / ".github/workflows/x.yml"))[0]
+
+    def test_hand_written_git_file_pointing_at_the_common_dir_asks(
+        self, main_and_worktree, tmp_path
+    ):
+        main, _ = main_and_worktree
+        forged = tmp_path / "forged2"
+        (forged / ".github" / "workflows").mkdir(parents=True)
+        (forged / ".github" / "workflows" / "x.yml").write_text(CI)
+        (forged / ".git").write_text(f"gitdir: {main / '.git'}\n")
+        assert not _judge(self._call(main, forged / ".github/workflows/x.yml"))[0]
+
+    def test_worktree_whose_back_link_is_wrong_asks(self, main_and_worktree):
+        main, tree = main_and_worktree
+        (main / ".git" / "worktrees" / "7" / "gitdir").write_text("/elsewhere/.git\n")
+        assert not _judge(self._call(main, tree / ".github/workflows/x.yml"))[0]
+
+
+class TestScriptFields:
+    @pytest.mark.parametrize(
+        "old,new,allowed",
+        [
+            ("        run: make check\n", "        run: make check\n        shell: bash\n", True),
+            ("        run: make check\n", "        run: make check\n        shell: pwsh\n", True),
+            ("        run: make check\n", "        run: make check\n        shell: bash -e {0}\n", False),
+            (
+                "        run: make check\n",
+                "        run: make check\n        working-directory: ${{ steps.a.outputs.dir }}\n",
+                False,
+            ),
+            (
+                "        run: make check\n",
+                "        run: make check\n        working-directory: ${{ matrix.os }}\n",
+                True,
+            ),
+            (
+                "        run: make check\n",
+                "        run: make check\n        shell: bash ${{ env.X }} {0}\n",
+                False,
+            ),
+        ],
+    )
+    def test_shell_and_working_directory(self, repo, old, new, allowed):
+        _workflow(repo, BUILD)
+        got, reason = _judge(_write(repo, _build(old, new)))
+        assert got is allowed, reason
+
+    def test_existing_custom_shell_kept_is_allowed(self, repo):
+        shelled = _build("        run: make check\n", "        run: make check\n        shell: bash -e {0}\n")
+        _workflow(repo, shelled)
+        assert _judge(_edit(repo, "run: make check", "run: make check --strict"))[0]
+
+    def test_existing_custom_shell_changed_asks(self, repo):
+        shelled = _build("        run: make check\n", "        run: make check\n        shell: bash -e {0}\n")
+        _workflow(repo, shelled)
+        assert not _judge(_edit(repo, "bash -e {0}", "bash -ex {0}"))[0]
+
+
+class TestAlarmCleanup:
+    def test_late_alarm_still_restores_handler_and_outer_timer(self, monkeypatch):
+        import signal
+
+        def outer(*_a):
+            pass
+
+        previous = signal.signal(signal.SIGALRM, outer)
+        signal.setitimer(signal.ITIMER_REAL, 30)
+        real = signal.setitimer
+        calls = {"n": 0}
+
+        def flaky(which, seconds, *rest):
+            calls["n"] += 1
+            result = real(which, seconds, *rest)
+            if seconds == 0 and calls["n"] == 2:
+                raise workflow_yaml.Refused("the analysis took too long")
+            return result
+
+        monkeypatch.setattr(workflow_edit.signal, "setitimer", flaky)
+        try:
+            with pytest.raises(workflow_yaml.Refused):
+                with workflow_edit._alarm(5):
+                    pass
+            assert signal.getsignal(signal.SIGALRM) is outer
+            assert real(signal.ITIMER_REAL, 0)[0] > 20
+        finally:
+            monkeypatch.undo()
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)

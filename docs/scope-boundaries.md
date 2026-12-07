@@ -214,7 +214,8 @@ in the same order, with no new one added (a new action is a new
 supply-chain dependency); adding or removing a job; a change to which run
 steps reference which credentials; and any new `${{ }}` expression that is
 not harmless. Expressions are counted per job and per kind of field
-(`run:` scripts, step `env` values, step `if`, and names and the rest), so
+(`run:` scripts with their `shell` and `working-directory`, step `env`
+values, step `if`, and names and the rest), so
 one already in a step's `env` or `if` cannot move into a script, and a
 second copy in a script counts as new. An expression is harmless when it
 reads only `matrix`, `runner`, `github.sha`, `repository`, `run_id`,
@@ -228,12 +229,16 @@ attacker-chosen text (a branch name, a step output built from an issue
 title) and a shell variable is the safe way to use them. `inputs`, `vars`,
 `github.event`, `github.head_ref` and `github.base_ref` are never harmless,
 and a new raw mention of `github.event` or `github.head_ref` anywhere in a
-script asks even outside an expression.
+script asks even outside an expression. A step's `shell` must be a built-in name (`bash`,
+`sh`, `pwsh`, `powershell`, `python`, `cmd`) or a custom template the job
+already had; a new or changed template (`bash -e {0}`) asks.
 
 The check fails closed. It asks for a new workflow file (it introduces
 triggers and permissions by definition); a path outside the
 `.github/workflows/` of the repository the session's config was read from
-or of a linked worktree of it (a nested or other repository, a symlink, a
+or of a linked worktree of it, checked from both ends (its `.git` file must
+name `<common dir>/worktrees/<name>`, whose `gitdir` file must name it back),
+so a hand-written `.git` file is not enough (a nested or other repository, a symlink, a
 `..` path resolving elsewhere, a subdirectory, or a lookalike such as
 `docs/.github/workflows/`, which the guard still treats as
 infrastructure); an `old_string` that is missing or matches more than once
@@ -242,9 +247,11 @@ merge keys, tags, duplicate keys or several documents; a document that is
 not a mapping; a `${{` that is never closed or an expression with an
 unbalanced quote (a `}}` inside a quoted literal does not close it).
 
-The analysis is bounded so that it always ends in an answer well inside the
-hook's 90-second timeout, after which the call would go through unchecked:
-a file over 64 KiB, or with more than 500 `${{`, before or after the edit,
+The analysis is bounded at three seconds, so it always ends in an answer
+well inside the hook timeout that matters: the runtime's own hook timeout or
+the plugin wrapper's 90 seconds, whichever is lower, after which the call
+would go through unchecked. A file over 64 KiB, or whose raw text holds more
+than 500 `${{` (a YAML-escaped `\x24{{` is not counted), before or after the edit,
 asks without analysis; bracket or collection nesting deeper than 64 asks;
 every scan is linear in the text; and the whole analysis runs under a
 three-second wall-clock timer (`SIGALRM` where the platform has it, plus
@@ -265,8 +272,12 @@ consumes (through `needs` and an artefact download). Changing a step's
 unprivileged job can change whether a later privileged job's `needs` gate
 passes and what outputs it reads. Step and job outputs and `github.ref_name`
 can carry attacker-chosen text, which is why they are not harmless inside a
-script. And a path-filter change under `"workflow-path-filters"` applies to
-every workflow, deploy workflows included: it changes when they run. The
+script. `matrix.*` is treated as harmless in scripts even when an unchanged
+`strategy.matrix` is built from event data. The setting is not tied to an
+issue: a confined edit in another story's worktree of the same repository
+is allowed too. And a path-filter change under `"workflow-path-filters"`
+applies to every workflow, deploy workflows included: it changes when they
+run. The
 control that
 matters is unchanged: the PR auth-scan still holds every pull request that
 touches `.github/workflows/` for a human merge.

@@ -85,6 +85,10 @@ ANALYSIS_SECONDS = 3.0
 
 _FREE_TOP_LEVEL = frozenset({"name", "jobs"})
 _FREE_JOB_KEYS = frozenset({"name", "timeout-minutes", "continue-on-error", "steps"})
+#: ``shell`` values GitHub runs without a custom template.
+_BUILTIN_SHELLS = frozenset({"bash", "sh", "pwsh", "powershell", "python", "cmd"})
+#: Step fields that become part of the command line, judged like the script.
+_SCRIPT_KEYS = frozenset({"run", "shell", "working-directory"})
 _RUN_STEP_KEYS = frozenset(
     {"name", "id", "if", "run", "shell", "working-directory", "env",
      "continue-on-error", "timeout-minutes"}
@@ -174,10 +178,15 @@ def _alarm(seconds: float) -> Iterator[None]:
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if pending[0] > 0:
-            signal.setitimer(signal.ITIMER_REAL, *pending)
+        # A late alarm can raise out of the cancel; the inner finally still
+        # restores the handler and any outer timer, and the caller turns the
+        # Refused into an ask.
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+            if pending[0] > 0:
+                signal.setitimer(signal.ITIMER_REAL, *pending)
 
 
 # ---------------------------------------------------------------------------
@@ -185,36 +194,62 @@ def _alarm(seconds: float) -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _linked_gitdir(root: Path) -> Path | None:
+    """The per-worktree git directory a ``.git`` file at *root* names."""
+    text = _read(root / ".git")
+    if text is None or not text.startswith("gitdir:"):
+        return None
+    gitdir = Path(text[len("gitdir:"):].strip())
+    return Path(os.path.realpath(gitdir if gitdir.is_absolute() else root / gitdir))
+
+
 def _common_dir(root: Path) -> Path | None:
     """The git common directory of the checkout at *root*, read from disk."""
     marker = root / ".git"
-    try:
-        if marker.is_dir():
-            return Path(os.path.realpath(marker))
-        text = marker.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+    if marker.is_dir():
+        return Path(os.path.realpath(marker))
+    gitdir = _linked_gitdir(root)
+    if gitdir is None:
         return None
-    if not text.startswith("gitdir:"):
-        return None
-    gitdir = Path(text[len("gitdir:"):].strip())
-    gitdir = gitdir if gitdir.is_absolute() else root / gitdir
-    try:
-        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
-    except OSError:
-        return Path(os.path.realpath(gitdir))
+    common = _read(gitdir / "commondir")
+    if common is None:
+        return gitdir
     common_path = Path(common)
     return Path(os.path.realpath(common_path if common_path.is_absolute() else gitdir / common_path))
 
 
 def _same_repository(checkout: Path, cwd: Path) -> bool:
-    """*checkout* is the cwd's repository, or a linked worktree of it."""
+    """*checkout* is the cwd's repository, or a linked worktree of it.
+
+    A linked worktree is checked from both ends: its ``.git`` file must
+    name ``<common dir>/worktrees/<name>``, and that directory's ``gitdir``
+    file must name the checkout's ``.git`` back, so a hand-written ``.git``
+    file pointing at the repository is not enough.
+    """
     session = _repository_root(cwd)
     if session is None or not (checkout / ".git").exists():
         return False
     if checkout == session:
         return True
-    common = _common_dir(checkout)
-    return common is not None and common == _common_dir(session)
+    common = _common_dir(session)
+    if common is None:
+        return False
+    if (checkout / ".git").is_dir():
+        return Path(os.path.realpath(checkout / ".git")) == common
+    gitdir = _linked_gitdir(checkout)
+    if gitdir is None or gitdir.parent != common / "worktrees":
+        return False
+    back = _read(gitdir / "gitdir")
+    if back is None:
+        return False
+    return Path(os.path.realpath(back)) == Path(os.path.realpath(checkout / ".git"))
 
 
 def _repository_root(cwd: Path) -> Path | None:
@@ -428,6 +463,17 @@ def _compare_steps(job: str, before: Any, after: Any) -> None:
             raise Refused(f"`jobs.{job}.steps[{index}]` sets `{extra[0]}`")
     if _action_steps(before) != _action_steps(after):
         raise Refused(f"the edit adds, removes, reorders or changes a `uses:` step in job `{job}`")
+    if _custom_shells(after) - _custom_shells(before):
+        raise Refused(f"the edit adds or changes a custom `shell` template in job `{job}`")
+
+
+def _custom_shells(steps: list) -> Counter:
+    return Counter(
+        step["shell"]
+        for step in steps
+        if isinstance(step, dict) and "uses" not in step
+        and "shell" in step and step["shell"] not in _BUILTIN_SHELLS
+    )
 
 
 def _action_steps(steps: list) -> list:
@@ -481,7 +527,7 @@ def _fields(job: dict) -> Iterator[tuple[str, str, bool]]:
         if not isinstance(step, dict) or "uses" in step:
             continue
         for key, value in step.items():
-            kind = key if key in ("run", "env", "if") else "other"
+            kind = "run" if key in _SCRIPT_KEYS else key if key in ("env", "if") else "other"
             for text, bare in _strings(value, key):
                 yield kind, text, bare
 
