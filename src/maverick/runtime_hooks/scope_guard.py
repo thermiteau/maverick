@@ -275,9 +275,11 @@ class _Segment:
     #: Each subshell's enclosing one, shared by all segments of one parse.
     parents: dict[int, int] = field(default_factory=dict)
     #: The control operators either side (``&&``, ``||``, ``;``, ``|``,
-    #: ``&``; a newline counts as ``;``).
+    #: ``&``; a bare newline counts as ``;``, ``&&`` + newline as ``&&``).
     before: str = ";"
     after: str | None = None
+    #: Part of an and-or list run in the background (``a && b &``).
+    background: bool = False
 
 
 def _segments(tokens: list[str]) -> list[_Segment]:
@@ -328,7 +330,7 @@ def _segments(tokens: list[str]) -> list[_Segment]:
             continue
         # A separator (&&, ||, ;, |, &, parentheses, newline).
         sep = tok.replace("(", "").replace(")", "")
-        sep = ";" if "\n" in sep else sep
+        sep = sep.replace("\n", "") or (";" if "\n" in sep else "")
         if words or targets:
             segments.append(_Segment(words, targets, scope, parents, before))
         if sep:
@@ -339,7 +341,23 @@ def _segments(tokens: list[str]) -> list[_Segment]:
         i += 1
     if words or targets:
         segments.append(_Segment(words, targets, scope, parents, before))
+    _mark_background(segments)
     return segments
+
+
+_AND_OR = frozenset({"&&", "||", "|", "|&"})
+
+
+def _mark_background(segments: list[_Segment]) -> None:
+    """Flag every segment of an and-or list that ends in ``&``."""
+    start = 0
+    for i, seg in enumerate(segments):
+        if (seg.after or ";") in _AND_OR:
+            continue
+        if seg.after == "&":
+            for member in segments[start:i + 1]:
+                member.background = True
+        start = i + 1
 
 
 def _strip_prefix(words: list[str]) -> list[str]:
@@ -630,9 +648,7 @@ def _changed_dir(name: str, args: list[str], here: Path | None) -> Path | None:
     ``cd`` alone, ``cd -`` and ``pushd +N`` go to a directory the command
     line does not name.
     """
-    while args and args[0] in ("-L", "-P", "-e", "-@", "-n"):
-        if args[0] == "-n" and name == "pushd":
-            return here  # only the stack changes
+    while args and args[0] in ("-L", "-P", "-e", "-@"):
         args = args[1:]
     if args[:1] == ["--"]:
         args = args[1:]
@@ -663,6 +679,30 @@ def _unknown_dir(action: str) -> Verdict:
     )
 
 
+def _restores_index_only(args: list[str]) -> bool:
+    """``git restore --staged`` with no option that could touch the working tree.
+
+    git accepts abbreviations (``--work`` for ``--worktree``), so only the
+    exact options listed count; any other option is not index-only.
+    """
+    staged = False
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ("--staged", "-S"):
+            staged = True
+        elif arg in ("--source", "-s"):
+            skip = True
+        elif arg.startswith("--source=") or re.fullmatch(r"-s.+", arg):
+            pass
+        elif arg in ("--", "-q", "--quiet") or not arg.startswith("-"):
+            pass
+        else:
+            return False
+    return staged
+
+
 #: ``git push`` options whose value is the next argument.
 _PUSH_VALUE_FLAGS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
 _NON_LITERAL_REF_RE = re.compile(r"[$`*?\[]")
@@ -691,7 +731,7 @@ def _push_verdict(
         if colon and not src:
             return Verdict(ASK, f"pushing an empty ref deletes remote {dst!r}")
         dst = dst if colon else src
-        dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+        dst = re.sub(r"^(refs/)?heads/", "", dst)
         if dst in protected:
             return Verdict(ASK, f"push targets protected branch {dst!r}")
         if dst in _CURRENT_BRANCH_REFS:
@@ -767,9 +807,7 @@ def _check_git(
         return None
     if verb == "clean" and any(re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", t) for t in rest):
         return Verdict(ASK, "git clean -f deletes untracked files irreversibly")
-    index_only = verb == "restore" and (
-        ("--staged" in rest or "S" in flags) and not ("--worktree" in rest or "W" in flags)
-    )
+    index_only = verb == "restore" and _restores_index_only(rest)
     if verb in ("checkout", "restore") and not index_only and (
         rest == ["."] or rest == ["--", "."] or joined.endswith(" .")
     ):
@@ -931,10 +969,12 @@ _MAX_NESTING = 3
 #: Commands that run another command or change where relative paths
 #: point. Their real write targets are invisible to argv parsing, so a
 #: command using one gets the coarse check as well.
+#: Wrappers :func:`.shell_shape.peel` sees through (``timeout``, ``nice``,
+#: ``stdbuf``, ``watch``, ``exec``) are judged by the command they run;
+#: ``xargs`` stays opaque, since it appends arguments argv cannot show.
 _OPAQUE_COMMANDS = frozenset(
-    {"cd", "pushd", "popd", "xargs", "timeout", "nice", "ionice", "stdbuf",
-     "parallel", "watch", "flock", "su", "doas", "chroot", "unbuffer", "exec",
-     "source", ".",
+    {"cd", "pushd", "popd", "ionice", "parallel", "flock", "su", "doas", "chroot",
+     "unbuffer", "source", ".",
      # Interpreters running inline code: argv cannot show what they write.
      "python", "python3", "node", "deno", "bun", "php", "ruby", "perl"}
 )
@@ -1054,11 +1094,14 @@ def _is_opaque(segments: list[_Segment]) -> bool:
     for seg in segments:
         if any(re.search(r"[$`*?\[{}~]", t) for t in seg.redirect_targets):
             return True
-        words = _strip_prefix(seg.words)
+        words, from_xargs = shell_shape.peel(_strip_prefix(seg.words), _strip_prefix)
+        if from_xargs:
+            return True
         if len(words) < len(seg.words) and any("$" in w for w in seg.words):
             return True
         if not words:
-            # Only assignments: a variable that a later command may write to.
+            # Only assignments (a variable a later command may write to), or a
+            # bare wrapper such as `exec >log`.
             if seg.words:
                 return True
             continue
@@ -1286,7 +1329,7 @@ def _git_verdict(
 
 #: Control operators around a ``cd`` that mean it may not move the shell
 #: running the next command: it ran conditionally, in a pipeline, or in
-#: the background.
+#: the background (see also :meth:`_ShellDirs.change`).
 _UNSURE_BEFORE = frozenset({"||", "|", "|&"})
 _UNSURE_AFTER = frozenset({"|", "|&", "&"})
 
@@ -1320,13 +1363,24 @@ class _ShellDirs:
     def change(self, seg: _Segment, name: str, args: list[str], chdir: bool) -> None:
         here = self.here(seg.scope)
         stack = self.stacks[seg.scope]
-        if name == "popd":
+        if name in ("pushd", "popd") and any(a[:1] in ("-", "+") for a in args):
+            # -n, +N, -N rotate or edit the stack: not emulated.
+            moved = None
+        elif name == "popd":
             moved = stack.pop() if stack else None
         else:
             moved = None if chdir else _changed_dir(name, args, here)
             if name == "pushd":
                 stack.append(here)
-        if seg.before in _UNSURE_BEFORE or (seg.after or ";") in _UNSURE_AFTER:
+        after = seg.after or ";"
+        if (
+            seg.background
+            or seg.before in _UNSURE_BEFORE
+            or after in _UNSURE_AFTER
+            # `make && cd x; git commit`: the cd ran only if make passed. Followed
+            # by && it is sure again, for what follows runs only if it ran.
+            or (seg.before == "&&" and after != "&&")
+        ):
             moved = None
         self.dirs[seg.scope] = moved
 

@@ -35,13 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkout's branch, so `cd app && git commit` on a feature branch is no
   longer refused from a session on `main`, and `cd <checkout-on-main> &&
   git commit` from a feature-branch session now asks. When the directory
-  cannot be resolved (a variable, `cd -`, a missing path, or a `cd` after
-  `||`, in a pipeline or backgrounded), a commit or a push without a literal
-  destination asks. `pushd`/`popd` keep their stack and
+  cannot be resolved (a variable, `cd -`, a missing path, a `cd` after `||`,
+  in a pipeline, backgrounded, or after `&&` without a following `&&`, or
+  `pushd`/`popd` with an option or `+N`), a commit or a push without a
+  literal destination asks. `pushd`/`popd` keep their stack and
   `cd "$(git rev-parse --show-toplevel)"` is resolved. A push is judged by
   each refspec's destination (`HEAD:main`, `refs/heads/main`; `+` is a force
   push), so a push to a literal, unprotected branch is allowed even from a
-  checkout of `main`. `git restore --staged .` (unstage only) is allowed.
+  checkout of `main` (`heads/main` counts as `main`). `git restore --staged .`
+  (unstage only, with no other option) is allowed. A command behind
+  `timeout`, `nice`, `stdbuf`, `watch` or `exec` is judged like the plain
+  command, so `timeout 5 cp Dockerfile /tmp/x` no longer asks.
 - **Git commands behind a wrapper, keyword, substitution or continuation
   line reach the git rules** (#193). The shell reading the `gh` rule gained
   in #189 (continuations joined as bash joins them, heredoc bodies ignored,

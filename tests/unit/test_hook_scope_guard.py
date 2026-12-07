@@ -186,6 +186,9 @@ class TestBranchAfterDirectoryChange:
             "pushd ../other-main && pushd ../on-feat; popd && git commit -m x",  # back on main
             'cd sub && cd "$(git rev-parse --show-toplevel)/../other-main" && git commit -m x',
             "pushd ../other-main && git commit -m x",
+            "pushd ../other-main >/dev/null 2>&1 && git commit -m x",
+            "make build && cd ../other-main && git commit -m x",
+            "cd ../other-main || exit 1; git commit -m x",
             "git -C ../other-main commit -m x",
             "git -C {root}/other-main push",
             "cd ../other-main; timeout 5 git commit -m x",
@@ -222,6 +225,19 @@ class TestBranchAfterDirectoryChange:
             "cd ../other-main | cat; git commit -m x",
             "cd ../other-main & git commit -m x",
             "pushd ../other-main | cat; git commit -m x",
+            # Stack options and rotations are not emulated (#205 second review).
+            "popd -n && git commit -m x",
+            "pushd -n ../other-main && git commit -m x",
+            "pushd +1 && git commit -m x",
+            "popd +1 && git commit -m x",
+            # A cd that ran only if an earlier command passed.
+            "make build && cd ../other-main; git commit -m x",
+            # The operator before a newline still counts.
+            "cd ../other-main &\ngit commit -m x",
+            "false ||\ncd ../other-main; git commit -m x",
+            "cd ../other-main |\ncat; git commit -m x",
+            # The whole and-or list runs in the background.
+            "cd ../other-main && make build & git commit -m x",
         ],
     )
     def test_unresolvable_directory_asks_for_commit_and_bare_push(self, guard, dirs, command):
@@ -246,6 +262,11 @@ class TestBranchAfterDirectoryChange:
             'cd sub && cd "$(git rev-parse --show-toplevel)" && git commit -m x',
             "cd sub && cd $(git rev-parse --show-toplevel) && git commit -m x",
             "cd sub && cd `git rev-parse --show-toplevel` && git commit -m x",
+            "pushd sub >/dev/null && make build && popd >/dev/null && git commit -m x",
+            "cd sub &&\ngit commit -m x",
+            "make build && cd sub && git commit -m x",
+            "cd sub || exit 1; git commit -m x",
+            "cd sub && cd .. && git commit -m x",
         ],
     )
     def test_unaffected_forms_stay_allowed(self, guard, dirs, command):
@@ -417,6 +438,8 @@ class TestPushDestinations:
             "git push origin +feat/1-x",  # a force push
             "git push origin +feat/1-x:feat/1-x",
             "git push -o ci.skip origin main",
+            "git push origin feat/1-x:heads/main",
+            "git push origin heads/main",
         ],
     )
     def test_protected_or_forced_destination_asks(self, guard, monkeypatch, branch, command):
@@ -432,6 +455,7 @@ class TestPushDestinations:
             "git push origin refs/heads/feat/1-x",
             "git push -o ci.skip origin feat/1-x",
             "cd $REPO && git push origin feat/1-x",
+            "git push origin heads/feat/1-x",
         ],
     )
     def test_literal_unprotected_destination_is_allowed_from_main(
@@ -455,11 +479,33 @@ class TestPushDestinations:
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
 
+class TestWrappedCopies:
+    """#205 second review: a wrapped copy is judged like a plain one."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cp Dockerfile /tmp/x", "timeout 5 cp Dockerfile /tmp/x", "nice cp Dockerfile /tmp/x",
+         "stdbuf -oL cp Dockerfile /tmp/x", "if true; then cp Dockerfile /tmp/x; fi"],
+    )
+    def test_reading_an_infra_file_is_allowed(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["timeout 5 cp /tmp/x Dockerfile", "nice cp /tmp/x .github/workflows/ci.yml",
+         "xargs cp Dockerfile"],  # xargs appends the destination
+    )
+    def test_writing_an_infra_file_asks(self, guard, command):
+        _asks_then_denies(guard, command)
+
+
 class TestRestoreStagedOnly:
     """#205 review: unstaging everything writes only the index."""
 
     @pytest.mark.parametrize(
-        "command", ["git restore --staged .", "git restore -S .", "git restore --staged -- ."]
+        "command",
+        ["git restore --staged .", "git restore -S .", "git restore --staged -- .",
+         "git restore --source HEAD --staged -q .", "git restore -sHEAD -S --quiet ."],
     )
     def test_unstage_all_is_allowed(self, guard, command):
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
@@ -467,7 +513,9 @@ class TestRestoreStagedOnly:
     @pytest.mark.parametrize(
         "command",
         ["git restore .", "git checkout .", "git restore --staged --worktree .",
-         "git restore -SW .", "git checkout -- ."],
+         "git restore -SW .", "git checkout -- .",
+         # git takes abbreviations: only the exact index-only options count.
+         "git restore --work --staged .", "git restore --stag .", "git restore --staged -p ."],
     )
     def test_working_tree_discards_still_ask(self, guard, command):
         _asks_then_denies(guard, command)
