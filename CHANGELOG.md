@@ -44,8 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   push), so a push to a literal, unprotected branch is allowed even from a
   checkout of `main` (`heads/main` counts as `main`). `git restore --staged .`
   (unstage only, with no other option) is allowed. A command behind
-  `timeout`, `nice`, `stdbuf`, `watch` or `exec` is judged like the plain
-  command, so `timeout 5 cp Dockerfile /tmp/x` no longer asks.
+  `timeout`, `nice`, `stdbuf` or `exec` (a nested `bash -c`/`eval` included)
+  is judged like the plain command by every rule, so `timeout 5 cp Dockerfile
+  /tmp/x` no longer asks; `watch` and `xargs` stay opaque to the write rules.
 - **Git commands behind a wrapper, keyword, substitution or continuation
   line reach the git rules** (#193). The shell reading the `gh` rule gained
   in #189 (continuations joined as bash joins them, heredoc bodies ignored,

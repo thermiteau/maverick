@@ -499,6 +499,81 @@ class TestWrappedCopies:
         _asks_then_denies(guard, command)
 
 
+#: Wrappers and keywords every rule must see through the same way.
+_PARITY_WRAPPERS = [
+    "timeout 5 {c}", "timeout -k 3 60 {c}", "nice {c}", "nice -n 5 {c}", "stdbuf -oL {c}",
+    "exec {c}", "watch -n 5 {c}", "xargs {c}", "sudo {c}", "env FOO=1 {c}", "time {c}",
+    "nohup {c}", "command {c}", "if true; then {c}; fi", "! {c}", "{{ {c}; }}",
+    "sudo timeout 5 {c}", "timeout 5 nice {c}",
+]
+_PARITY_INNER = [
+    "cp x Dockerfile", "cp Dockerfile /tmp/x", "rm .github/workflows/ci.yml", "tee Dockerfile",
+    "cat Dockerfile", "make test", "bash deploy.sh",
+    "bash -c 'cp x Dockerfile'", "bash -c 'make test'", "bash -c 'cat Dockerfile'",
+    "eval 'cp x Dockerfile'", "sh -c 'git push origin main'", "bash -c 'git reset --hard'",
+    "git push origin main", "git push origin feat/1-x", "git reset --hard", "git status",
+    "git checkout main -- Dockerfile", "cat .maverick/config.json",
+    "sed -i s/a/b/ .maverick/config.json",
+]
+_RANK = {scope_guard.ALLOW: 0, scope_guard.ASK: 1, scope_guard.DENY: 2}
+
+
+class TestWrapperParity:
+    """#205 security review: a wrapper peeled for one rule is peeled for all,
+    so a wrapped command is judged like the plain one, or more strictly."""
+
+    @pytest.fixture(autouse=True)
+    def _feature_branch(self, guard, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+
+    @pytest.mark.parametrize("inner", _PARITY_INNER)
+    @pytest.mark.parametrize("wrapper", _PARITY_WRAPPERS)
+    def test_wrapped_is_never_looser(self, guard, wrapper, inner):
+        plain = guard.decide(_bash(inner)).decision
+        wrapped = guard.decide(_bash(wrapper.format(c=inner))).decision
+        assert _RANK[wrapped] >= _RANK[plain], (wrapper, inner)
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        ["timeout 5 {c}", "nice {c}", "stdbuf -oL {c}", "exec {c}", "sudo {c}",
+         "timeout 5 nice {c}", "! {c}"],
+    )
+    @pytest.mark.parametrize(
+        "inner",
+        ["cp x Dockerfile", "cp Dockerfile /tmp/x", "bash -c 'cp x .github/workflows/ci.yml'",
+         "bash -c 'make test'", "bash -c 'cat Dockerfile'", "eval 'cp x Dockerfile'",
+         "bash -c 'git reset --hard'", "git push origin main", "git status"],
+    )
+    def test_transparent_wrappers_match_exactly(self, guard, wrapper, inner):
+        plain = guard.decide(_bash(inner)).decision
+        assert guard.decide(_bash(wrapper.format(c=inner))).decision == plain, (wrapper, inner)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "timeout 60 bash -c 'cp x Dockerfile'",
+            "nice sh -c 'cp x .github/workflows/ci.yml'",
+            "exec bash -c 'rm Dockerfile'",
+            "timeout 5 eval 'cp x Dockerfile'",
+            "timeout 60 bash -c 'git push origin main'",
+            "timeout 5 bash -c 'git reset --hard'",
+            "watch 'cp x Dockerfile'",  # watch runs its words through sh -c
+            "watch -n 5 'rm .github/workflows/ci.yml'",
+            "watch git push origin main",
+        ],
+    )
+    def test_wrapped_nested_writes_ask(self, guard, command):
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ["timeout 60 bash -c 'make test'", "timeout 60 bash -c 'cat Dockerfile'",
+         "nice sh -c 'git status'", "watch -n 5 git status", "watch -n 5 'git log -1'"],
+    )
+    def test_wrapped_harmless_commands_allow(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
 class TestRestoreStagedOnly:
     """#205 review: unstaging everything writes only the index."""
 

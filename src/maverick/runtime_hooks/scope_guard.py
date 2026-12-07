@@ -419,12 +419,26 @@ def _option_value(args: list[str], short: str, long: str) -> list[str]:
     return values
 
 
+def _unwrapped(words: list[str]) -> tuple[list[str], bool, bool]:
+    """The words of the command a segment runs, past assignments, keywords
+    and wrappers (``if``, ``sudo``, ``timeout 5``). Every rule reads a
+    segment through this, so a wrapper peeled for one is peeled for all.
+
+    Also whether ``xargs`` feeds it (it appends arguments argv cannot show)
+    and whether ``watch`` runs it (through ``sh -c``, so one quoted word can
+    be a whole script); callers treat both as opaque.
+    """
+    peeled, from_xargs = shell_shape.peel(_strip_prefix(words), _strip_prefix)
+    prefix = words[: len(words) - len(peeled)]
+    return peeled, from_xargs, any(command_name(w) == "watch" for w in prefix)
+
+
 def _command_write_targets(words: list[str]) -> list[str]:
     """Files a simple command writes to, judged from its argv alone.
 
     Past any keyword or wrapper (``if``, ``timeout 5``), as the git rules see it.
     """
-    words = shell_shape.peel(_strip_prefix(words), _strip_prefix)[0]
+    words = _unwrapped(words)[0]
     if not words:
         return []
     cmd, args = command_name(words[0]), words[1:]
@@ -1094,8 +1108,8 @@ def _is_opaque(segments: list[_Segment]) -> bool:
     for seg in segments:
         if any(re.search(r"[$`*?\[{}~]", t) for t in seg.redirect_targets):
             return True
-        words, from_xargs = shell_shape.peel(_strip_prefix(seg.words), _strip_prefix)
-        if from_xargs:
+        words, from_xargs, via_watch = _unwrapped(seg.words)
+        if from_xargs or via_watch:
             return True
         if len(words) < len(seg.words) and any("$" in w for w in seg.words):
             return True
@@ -1109,6 +1123,8 @@ def _is_opaque(segments: list[_Segment]) -> bool:
         args = words[1:]
         if name in _OPAQUE_COMMANDS:
             return True
+        if (name in _NESTED_SHELLS or name == "eval") and not _nested_script(words):
+            return True  # a shell reading a file or stdin: its writes are unseen
         if name == "find" and any(
             a in ("-exec", "-execdir", "-ok", "-okdir", "-delete") or a.startswith("-fprint")
             for a in args
@@ -1133,8 +1149,8 @@ def _only_plain_reads(segments: list[_Segment]) -> bool:
             return False
         if seg.words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg.words[0]):
             return False
-        words = _strip_prefix(seg.words)
-        if not words:
+        words, from_xargs, via_watch = _unwrapped(seg.words)
+        if not words or from_xargs or via_watch:
             return False
         if command_name(words[0]) not in _READ_ONLY_COMMANDS:
             return False
@@ -1148,7 +1164,9 @@ def _is_guard_config(path: str) -> bool:
 
 def _hands_file_to_writer(seg: _Segment, rel: str) -> bool:
     """A command that is not a known reader names *rel* in its arguments."""
-    words = _strip_prefix(seg.words)
+    words, from_xargs, via_watch = _unwrapped(seg.words)
+    if (from_xargs or via_watch) and any(rel in w for w in words):
+        return True
     return bool(
         words
         and command_name(words[0]) not in _READ_ONLY_COMMANDS
@@ -1225,7 +1243,7 @@ def _expand_nested(
     unparsed: list[str] = []
     for seg in segments:
         out.append(seg)
-        script = _nested_script(_strip_prefix(seg.words))
+        script = _nested_script(_unwrapped(seg.words)[0])
         if script == _UNKNOWN_SCRIPT:
             unparsed.append(" ".join(seg.words))  # fail closed: coarse check
             continue
@@ -1287,7 +1305,7 @@ def _peeled(seg: _Segment) -> tuple[list[str], bool, bool]:
     Also whether ``xargs`` feeds it, and whether a wrapper option moved it
     to another directory (``env -C dir``).
     """
-    peeled, from_xargs = shell_shape.peel(_strip_prefix(seg.words), _strip_prefix)
+    peeled, from_xargs, _ = _unwrapped(seg.words)
     prefix = seg.words[: len(seg.words) - len(peeled)]
     return peeled, from_xargs, any(shell_shape.CHDIR_FLAG_RE.match(w) for w in prefix)
 
