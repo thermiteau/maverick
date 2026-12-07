@@ -133,6 +133,469 @@ class TestProtectedBranches:
         assert verdict.decision == guard.ALLOW
 
 
+def _checkout(path: Path, branch: str) -> Path:
+    """A real git repository at *path* with *branch* checked out."""
+    path.mkdir(parents=True, exist_ok=True)
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a")
+    if branch != "main":
+        git("checkout", "-q", "-b", branch)
+    return path
+
+
+class TestBranchAfterDirectoryChange:
+    """#195: commit and push judge the branch where git runs, not the session's."""
+
+    @pytest.fixture
+    def dirs(self, tmp_path):
+        session_main = _checkout(tmp_path / "on-main", "main")
+        _checkout(session_main / "app", "feat/1-app")
+        session_feat = _checkout(tmp_path / "on-feat", "feat/2-x")
+        (session_feat / "sub").mkdir()
+        _checkout(tmp_path / "other-main", "main")
+        return session_main, session_feat
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd app && git commit -m x",
+            "cd app\ngit commit -m x",
+            "cd ./app && git push",
+            "pushd app && git commit -m x",
+            "git -C app commit -m x",
+            "cd app && timeout 5 git commit -m x",
+            "if cd app; then git commit -m x; fi",
+        ],
+    )
+    def test_feature_checkout_under_a_main_session_is_allowed(self, guard, dirs, command):
+        session_main, _ = dirs
+        assert guard.decide(_bash(command, cwd=str(session_main))).decision == guard.ALLOW
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd ../other-main && git commit -m x",
+            "cd {root}/other-main && git commit -m x",
+            "cd ../other-main && git push",
+            "cd ../other-main && git push origin HEAD",
+            "cd ../other-main && git push origin $BRANCH",  # no literal destination
+            "pushd ../other-main && pushd ../on-feat; popd && git commit -m x",  # back on main
+            'cd sub && cd "$(git rev-parse --show-toplevel)/../other-main" && git commit -m x',
+            "pushd ../other-main && git commit -m x",
+            "pushd ../other-main >/dev/null 2>&1 && git commit -m x",
+            "make build && cd ../other-main && git commit -m x",
+            "cd ../other-main || exit 1; git commit -m x",
+            "git -C ../other-main commit -m x",
+            "git -C {root}/other-main push",
+            "cd ../other-main; timeout 5 git commit -m x",
+            'cd ../other-main && echo "$(git commit -m x)"',
+            "bash -c 'cd ../other-main && git commit -m x'",
+            'echo "$(cd ../other-main && git commit -m x)"',
+        ],
+    )
+    def test_main_checkout_under_a_feature_session_asks(self, guard, dirs, tmp_path, command):
+        _, session_feat = dirs
+        call = _bash(command.format(root=tmp_path), cwd=str(session_feat))
+        verdict = guard.decide(call)
+        assert verdict.decision == guard.ASK, command
+        resolved = guard.resolve(verdict, call, env={"MAVERICK_AUTONOMOUS": "1"})
+        assert resolved.decision == guard.DENY, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd $REPO && git commit -m x",
+            "cd - && git commit -m x",
+            "cd && git commit -m x",
+            "popd && git commit -m x",
+            "cd no-such-dir && git commit -m x",
+            "cd $REPO && git push",
+            "cd $REPO && git push origin",
+            "cd $REPO && git push origin HEAD",
+            "env -C ../other-main git commit -m x",
+            "git -C $REPO commit -m x",
+            "cd $REPO 'unbalanced && git commit -m x",
+            'cd "$DIR" && git push origin "$BRANCH"',  # unknown directory and refspec
+            # A cd that may not move the next command's shell (#205 review).
+            "false || cd ../other-main; git commit -m x",
+            "cd ../other-main | cat; git commit -m x",
+            "cd ../other-main & git commit -m x",
+            "pushd ../other-main | cat; git commit -m x",
+            # Stack options and rotations are not emulated (#205 second review).
+            "popd -n && git commit -m x",
+            "pushd -n ../other-main && git commit -m x",
+            "pushd +1 && git commit -m x",
+            "popd +1 && git commit -m x",
+            # A cd that ran only if an earlier command passed.
+            "make build && cd ../other-main; git commit -m x",
+            # The operator before a newline still counts.
+            "cd ../other-main &\ngit commit -m x",
+            "false ||\ncd ../other-main; git commit -m x",
+            "cd ../other-main |\ncat; git commit -m x",
+            # The whole and-or list runs in the background.
+            "cd ../other-main && make build & git commit -m x",
+        ],
+    )
+    def test_unresolvable_directory_asks_for_commit_and_bare_push(self, guard, dirs, command):
+        _, session_feat = dirs
+        verdict = guard.decide(_bash(command, cwd=str(session_feat)))
+        assert verdict.decision == guard.ASK, command
+        assert "directory change" in verdict.reason, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd $REPO && git push origin feat/2-x",  # an explicit refspec says what is pushed
+            "cd $REPO && git status && git log --oneline",
+            "(cd ../other-main && git status) && git commit -m x",  # the cd ends with the subshell
+            "(cd ../other-main); (git commit -m x)",
+            "cd ../other-main && cd ../on-feat && git commit -m x",
+            "cd ../other-main && git push origin feat/2-x",  # a literal, unprotected destination
+            "git -C ../other-main push origin HEAD:feat/2-x",
+            "cd $REPO && git push origin refs/heads/feat/2-x",
+            "pushd ../other-main >/dev/null && git status && popd && git commit -m x",
+            "pushd ../other-main && pushd ../on-feat && git commit -m x",
+            'cd sub && cd "$(git rev-parse --show-toplevel)" && git commit -m x',
+            "cd sub && cd $(git rev-parse --show-toplevel) && git commit -m x",
+            "cd sub && cd `git rev-parse --show-toplevel` && git commit -m x",
+            "pushd sub >/dev/null && make build && popd >/dev/null && git commit -m x",
+            "cd sub &&\ngit commit -m x",
+            "make build && cd sub && git commit -m x",
+            "cd sub || exit 1; git commit -m x",
+            "cd sub && cd .. && git commit -m x",
+        ],
+    )
+    def test_unaffected_forms_stay_allowed(self, guard, dirs, command):
+        _, session_feat = dirs
+        assert guard.decide(_bash(command, cwd=str(session_feat))).decision == guard.ALLOW, command
+
+
+#: The accidental forms of #193: a git command behind a wrapper, keyword,
+#: substitution or continuation line.
+_WRAPPED_PUSHES = [
+    "timeout 5 git push {ref}",
+    "timeout -s KILL 5 git push {ref}",
+    "nice git push {ref}",
+    "nice -n 5 git push {ref}",
+    "xargs git push {ref}",
+    "exec git push {ref}",
+    "stdbuf -oL git push {ref}",
+    "watch -n 5 git push {ref}",
+    "! git push {ref}",
+    "{{ git push {ref}; }}",
+    "if make test; then git push {ref}; fi",
+    "for r in origin; do git push {ref}; done",
+    "while false; do :; done && git push {ref}",
+    'echo "$(git push {ref})"',
+    '"$(git push {ref})"',
+    "x=`git push {ref}`",
+    "git push \\\n{ref}",
+    "git \\\n  push {ref}",
+    "if sudo git push {ref}; then :; fi",
+]
+
+
+class TestGitBehindWrappers:
+    """#193: wrapped git commands reach the same structured rules."""
+
+    @pytest.fixture(autouse=True)
+    def _feature_branch(self, guard, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+
+    @pytest.mark.parametrize("form", _WRAPPED_PUSHES)
+    def test_push_to_protected_branch_asks_then_denies(self, guard, form):
+        _asks_then_denies(guard, form.format(ref="origin main"))
+        _asks_then_denies(guard, form.format(ref="origin feat/1-x:main"))
+
+    @pytest.mark.parametrize("form", _WRAPPED_PUSHES)
+    def test_push_of_a_feature_branch_is_allowed(self, guard, form):
+        command = form.format(ref="origin feat/1-x")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git reset \\\n--hard HEAD~1",
+            "git push \\\n--force origin feat/1-x",
+            "timeout 5 git reset --hard HEAD~1",
+            "if true; then git branch -D feat/old; fi",
+            "! git clean -fd",
+            '{ git checkout .; }',
+            'echo "$(git restore .)"',
+            "nice git filter-branch --tree-filter 'rm -f x'",
+            "xargs git push --force origin feat/1-x",
+            "echo main | xargs git push origin",  # xargs supplies the refspec
+        ],
+    )
+    def test_destructive_forms_ask_then_deny(self, guard, command):
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "timeout 5 git status",
+            "xargs git log",
+            "git log \\\n  --oneline",
+            'git commit -m "git push later"',
+            'echo "git push origin main"',
+            'grep -r "git push" docs/',
+            "grep -rn 'git reset --hard' docs/",
+            "if git diff --quiet; then echo clean; fi",
+            "for f in $(git ls-files); do echo $f; done",
+            "git log --oneline | head",
+            "git ls-files -m | xargs git add",
+            "nice git gc",
+            'echo "$(git rev-parse --abbrev-ref HEAD)"',
+            "git commit -F - <<'EOF'\nfix: guard (#193)\n\nRun git push origin main and\n"
+            "git reset --hard HEAD~1 only by hand.\nEOF",
+            "git commit -F - <<'EOF'\ndon't git push origin main\ngit branch -D x\nEOF",
+            'git commit -m "$(cat <<\'EOF\'\nfix: x\n\ngit push origin main\n'
+            'git reset --hard\nEOF\n)"',
+        ],
+    )
+    def test_routine_work_stays_allowed(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestCheckoutOntoProtectedPaths:
+    """#171 (accidental form): copying a file from a ref over a protected path
+    gets the verdict an edit to that path gets."""
+
+    @pytest.mark.parametrize(
+        ("command", "target"),
+        [
+            ("git checkout main -- .github/workflows/ci.yml", ".github/workflows/ci.yml"),
+            ("git checkout origin/main -- src/app.py Dockerfile", "Dockerfile"),
+            ("git restore --source main -- infra/main.tf", "infra/main.tf"),
+            ("git restore --source=HEAD~1 Dockerfile", "Dockerfile"),
+            ("git restore -s main --worktree --staged docker-compose.yml", "docker-compose.yml"),
+            # Without `--` (#205 review): every operand after the ref is a path.
+            ("git checkout origin/main Dockerfile", "Dockerfile"),
+            ("git checkout main .github/workflows/ci.yml", ".github/workflows/ci.yml"),
+            ("git checkout HEAD~1 src/app.py infra/main.tf", "infra/main.tf"),
+            # Behind a wrapper or keyword, or in a substitution, as the git rules see it.
+            ("timeout 5 git checkout main -- Dockerfile", "Dockerfile"),
+            ("if true; then git checkout main -- Dockerfile; fi", "Dockerfile"),
+            ('echo "$(git restore --source main Dockerfile)"', "Dockerfile"),
+            ("git checkout main \\\n  -- Dockerfile", "Dockerfile"),
+        ],
+    )
+    def test_infra_paths_ask_like_an_edit(self, guard, command, target):
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert repr(target) in verdict.reason
+        assert guard.decide(_edit(target)).decision == guard.ASK
+
+    def test_guard_config_asks_like_an_edit(self, guard):
+        config = ".maverick/" + "config.json"
+        assert guard.decide(_bash(f"git checkout main -- {config}")).decision == guard.ASK
+        assert guard.decide(_edit(config)).decision == guard.ASK
+
+    def test_session_auth_is_denied_like_an_edit(self, guard):
+        grant = ".maverick/" + "session-auth.json"
+        verdict = guard.decide(_bash(f"git restore --source main -- {grant}"))
+        assert verdict.decision == guard.DENY and verdict.always_deny
+        assert guard.decide(_edit(grant)).decision == guard.DENY
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git checkout main -- src/app.py",
+            "git checkout feat/1-x",
+            "git checkout -- Dockerfile",  # from the index: not a ref copied over
+            "git restore Dockerfile",
+            "git restore --source main --staged Dockerfile",  # the index only
+            "git checkout main",
+            "git checkout -b feat/y",
+            "git checkout -b feat/y origin/main",  # a start point, not a path
+            "git checkout -B feat/y main",
+            "git checkout --orphan gh-pages main",
+            "timeout 5 git checkout main -- src/app.py",
+            'echo "$(git checkout feat/1-x)"',
+        ],
+    )
+    def test_other_forms_are_unchanged(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestPushDestinations:
+    """#205 review: a refspec is judged by its destination, wherever git runs."""
+
+    @pytest.mark.parametrize("branch", ["feat/1-x", "main"])
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push origin HEAD:main",
+            "git push origin feat/1-x:refs/heads/main",
+            "git push origin refs/heads/main",
+            "git push origin @:refs/heads/stable",
+            "cd $REPO && git push origin HEAD:main",
+            "cd $REPO && git push origin feat/1-x:refs/heads/main",
+            "git push origin +feat/1-x",  # a force push
+            "git push origin +feat/1-x:feat/1-x",
+            "git push -o ci.skip origin main",
+            "git push origin feat/1-x:heads/main",
+            "git push origin heads/main",
+        ],
+    )
+    def test_protected_or_forced_destination_asks(self, guard, monkeypatch, branch, command):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: branch)
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push origin feat/1-x",
+            "git push -u origin feat/1-x",
+            "git push origin HEAD:feat/1-x",
+            "git push origin refs/heads/feat/1-x",
+            "git push -o ci.skip origin feat/1-x",
+            "cd $REPO && git push origin feat/1-x",
+            "git push origin heads/feat/1-x",
+        ],
+    )
+    def test_literal_unprotected_destination_is_allowed_from_main(
+        self, guard, monkeypatch, command
+    ):
+        # Pushing feat/1-x does not write main, even with main checked out.
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git push", "git push origin", "git push origin HEAD", "git push origin $BRANCH",
+         "git push -u origin @"],
+    )
+    def test_current_branch_still_decides_without_a_literal_destination(
+        self, guard, monkeypatch, command
+    ):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "main")
+        _asks_then_denies(guard, command)
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestWrappedCopies:
+    """#205 second review: a wrapped copy is judged like a plain one."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cp Dockerfile /tmp/x", "timeout 5 cp Dockerfile /tmp/x", "nice cp Dockerfile /tmp/x",
+         "stdbuf -oL cp Dockerfile /tmp/x", "if true; then cp Dockerfile /tmp/x; fi"],
+    )
+    def test_reading_an_infra_file_is_allowed(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["timeout 5 cp /tmp/x Dockerfile", "nice cp /tmp/x .github/workflows/ci.yml",
+         "xargs cp Dockerfile"],  # xargs appends the destination
+    )
+    def test_writing_an_infra_file_asks(self, guard, command):
+        _asks_then_denies(guard, command)
+
+
+#: Wrappers and keywords every rule must see through the same way.
+_PARITY_WRAPPERS = [
+    "timeout 5 {c}", "timeout -k 3 60 {c}", "nice {c}", "nice -n 5 {c}", "stdbuf -oL {c}",
+    "exec {c}", "watch -n 5 {c}", "xargs {c}", "sudo {c}", "env FOO=1 {c}", "time {c}",
+    "nohup {c}", "command {c}", "if true; then {c}; fi", "! {c}", "{{ {c}; }}",
+    "sudo timeout 5 {c}", "timeout 5 nice {c}",
+]
+_PARITY_INNER = [
+    "cp x Dockerfile", "cp Dockerfile /tmp/x", "rm .github/workflows/ci.yml", "tee Dockerfile",
+    "cat Dockerfile", "make test", "bash deploy.sh",
+    "bash -c 'cp x Dockerfile'", "bash -c 'make test'", "bash -c 'cat Dockerfile'",
+    "eval 'cp x Dockerfile'", "sh -c 'git push origin main'", "bash -c 'git reset --hard'",
+    "git push origin main", "git push origin feat/1-x", "git reset --hard", "git status",
+    "git checkout main -- Dockerfile", "cat .maverick/config.json",
+    "sed -i s/a/b/ .maverick/config.json",
+]
+_RANK = {scope_guard.ALLOW: 0, scope_guard.ASK: 1, scope_guard.DENY: 2}
+
+
+class TestWrapperParity:
+    """#205 security review: a wrapper peeled for one rule is peeled for all,
+    so a wrapped command is judged like the plain one, or more strictly."""
+
+    @pytest.fixture(autouse=True)
+    def _feature_branch(self, guard, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+
+    @pytest.mark.parametrize("inner", _PARITY_INNER)
+    @pytest.mark.parametrize("wrapper", _PARITY_WRAPPERS)
+    def test_wrapped_is_never_looser(self, guard, wrapper, inner):
+        plain = guard.decide(_bash(inner)).decision
+        wrapped = guard.decide(_bash(wrapper.format(c=inner))).decision
+        assert _RANK[wrapped] >= _RANK[plain], (wrapper, inner)
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        ["timeout 5 {c}", "nice {c}", "stdbuf -oL {c}", "exec {c}", "sudo {c}",
+         "timeout 5 nice {c}", "! {c}"],
+    )
+    @pytest.mark.parametrize(
+        "inner",
+        ["cp x Dockerfile", "cp Dockerfile /tmp/x", "bash -c 'cp x .github/workflows/ci.yml'",
+         "bash -c 'make test'", "bash -c 'cat Dockerfile'", "eval 'cp x Dockerfile'",
+         "bash -c 'git reset --hard'", "git push origin main", "git status"],
+    )
+    def test_transparent_wrappers_match_exactly(self, guard, wrapper, inner):
+        plain = guard.decide(_bash(inner)).decision
+        assert guard.decide(_bash(wrapper.format(c=inner))).decision == plain, (wrapper, inner)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "timeout 60 bash -c 'cp x Dockerfile'",
+            "nice sh -c 'cp x .github/workflows/ci.yml'",
+            "exec bash -c 'rm Dockerfile'",
+            "timeout 5 eval 'cp x Dockerfile'",
+            "timeout 60 bash -c 'git push origin main'",
+            "timeout 5 bash -c 'git reset --hard'",
+            "watch 'cp x Dockerfile'",  # watch runs its words through sh -c
+            "watch -n 5 'rm .github/workflows/ci.yml'",
+            "watch git push origin main",
+        ],
+    )
+    def test_wrapped_nested_writes_ask(self, guard, command):
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ["timeout 60 bash -c 'make test'", "timeout 60 bash -c 'cat Dockerfile'",
+         "nice sh -c 'git status'", "watch -n 5 git status", "watch -n 5 'git log -1'"],
+    )
+    def test_wrapped_harmless_commands_allow(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestRestoreStagedOnly:
+    """#205 review: unstaging everything writes only the index."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git restore --staged .", "git restore -S .", "git restore --staged -- .",
+         "git restore --source HEAD --staged -q .", "git restore -sHEAD -S --quiet ."],
+    )
+    def test_unstage_all_is_allowed(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git restore .", "git checkout .", "git restore --staged --worktree .",
+         "git restore -SW .", "git checkout -- .",
+         # git takes abbreviations: only the exact index-only options count.
+         "git restore --work --staged .", "git restore --stag .", "git restore --staged -p ."],
+    )
+    def test_working_tree_discards_still_ask(self, guard, command):
+        _asks_then_denies(guard, command)
+
+
 class TestPullRequestsIntoProtectedBranches:
     """#187: merging into a protected branch is gated like pushing to it."""
 
@@ -1107,6 +1570,20 @@ class TestKnownLimits:
     )
     def test_crafted_forms_are_not_seen(self, guard, gh_base, command):
         gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git $VERB origin main",  # the subcommand in a variable (#193: not asked)
+            "git $'push' origin main",  # ANSI-C quoting
+            "G=git; $G push origin main",  # the command word in a variable
+            "python3 -c 'import os; os.system(\"git push origin main\")'",  # an interpreter
+            "cat <<X | bash\ngit push origin main\nX",  # a script fed through a heredoc
+        ],
+    )
+    def test_crafted_git_forms_are_not_seen(self, guard, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
 

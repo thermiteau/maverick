@@ -19,8 +19,8 @@ documented limits, the same list as in ``mav-scope-boundaries``:
 Where an honest command is ambiguous (``gh pr merge "$PR"``, a non-literal
 base, a GraphQL query built from a variable) it asks.
 
-The command line is first read as bash reads it (:mod:`.pr_guard_shell`:
-continuations joined, heredoc bodies removed). Then:
+The command line is first read as bash reads it (:mod:`.shell_shape`, shared
+with the git rules: continuations joined, heredoc bodies removed). Then:
 
 1. **Structured.** Each simple command whose command word is ``gh`` (or
    Maverick's ``maverick gh-app gh`` wrapper), after any shell keyword or
@@ -43,7 +43,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from maverick.runtime_hooks.pr_guard_api import (
@@ -60,7 +60,13 @@ from maverick.runtime_hooks.pr_guard_api import (
     parse,
     unresolved,
 )
-from maverick.runtime_hooks.pr_guard_shell import executable_text, prepare, substitutions
+from maverick.runtime_hooks.shell_shape import (
+    CHDIR_FLAG_RE,
+    command_name,
+    executable_text,
+    peel,
+    walk,
+)
 
 __all__ = ["UNREADABLE", "command_reason"]
 
@@ -172,7 +178,6 @@ _REPO_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9.-]*/)?[A-Za-z0-9][A-Za-z0-9-]*
 #: repository or checkout. GH_REPO/GH_HOST inline on the gh call itself are
 #: the exception: validated, they are passed to the lookup.
 _SENSITIVE_ENV_RE = re.compile(r"^(GH_|GITHUB_|GIT_|LD_|DYLD_)|^(PATH|HOME|XDG_CONFIG_HOME)$")
-_CHDIR_FLAG_RE = re.compile(r"^(-[A-Za-z]*[CD].*|--chdir(=.*)?)$")
 _ENV_BUILTINS = frozenset({"export", "declare", "typeset", "unset", "readonly", "local"})
 _SOURCING = frozenset({"source", ".", "eval"})
 _GH_STATE_PATHS = (["repo", "set-default"], ["auth", "switch"], ["auth", "login"], ["config", "set"])
@@ -191,7 +196,7 @@ class _Taint:
             if any(_sensitive(w) for w in words):
                 self.env = True
             return
-        name = stripped[0] if stripped[0] == "." else Path(stripped[0]).name
+        name = stripped[0] if stripped[0] == "." else command_name(stripped[0])
         if name in _ENV_BUILTINS and any(_sensitive(w) for w in stripped[1:]):
             self.env = True
         elif name in _SOURCING:
@@ -215,9 +220,24 @@ class _Context:
     lookup_allowed: bool
     known_dir: bool
     branch_changed: bool = False
+    cwd: Path = field(default_factory=Path)
+    #: Answers already fetched while judging this command line, shared by
+    #: every gh call in it, so a merge seen at two substitution levels is
+    #: looked up once (#198).
+    memo: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], str | None] = field(
+        default_factory=dict
+    )
+
+    def lookup(self, query: list[str]) -> str | None:
+        key = (tuple(query), tuple(sorted(self.env.items())))
+        if key not in self.memo:
+            self.memo[key] = _gh_output(self.cwd, query, self.env)
+        return self.memo[key]
 
 
-def _context(prefix: list[str], known_dir: bool, taint: _Taint) -> _Context:
+def _context(
+    prefix: list[str], known_dir: bool, taint: _Taint, cwd: Path, memo: dict,
+) -> _Context:
     """What the words before ``gh``, and the commands before it, mean for the lookup."""
     env: dict[str, str] = {}
     lookup_allowed = not taint.env
@@ -231,10 +251,10 @@ def _context(prefix: list[str], known_dir: bool, taint: _Taint) -> _Context:
                 env[name] = value
             elif _sensitive(name):
                 lookup_allowed = False
-        elif _CHDIR_FLAG_RE.match(word):
+        elif CHDIR_FLAG_RE.match(word):
             # env -C dir / env --chdir=dir / sudo -D dir: like a `cd`.
             known_dir = False
-    return _Context(env, lookup_allowed, known_dir, taint.branch)
+    return _Context(env, lookup_allowed, known_dir, taint.branch, cwd, memo)
 
 
 # ---------------------------------------------------------------------------
@@ -261,23 +281,9 @@ _FALLBACK_RE = re.compile(
     r"(?:\S*/)?gh(?:\s+--)?(?:\s+-\S+(?:\s+[^\s-]\S*)?)*?\s+(?:pr\s+(?:merge|create|edit)|api)\b"
 )
 
-#: Shell keywords, and wrappers that run the rest of their words as a
-#: command (with the options that take a value). They are peeled off so
-#: ``timeout 5 gh pr merge 5`` is judged as ``gh pr merge 5``.
-_KEYWORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "{"})
-_WRAPPERS: dict[str, tuple[str, ...]] = {
-    "timeout": ("-s", "--signal", "-k", "--kill-after"),
-    "nice": ("-n", "--adjustment"),
-    "xargs": ("-n", "-I", "-L", "-P", "-d", "-s", "-E", "-a", "--max-args", "--replace",
-              "--max-lines", "--max-procs", "--delimiter", "--arg-file", "--eof"),
-    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
-    "watch": ("-n", "--interval"),
-    "exec": ("-a",),
-}
 #: Stands for the arguments ``xargs`` appends: unknown, and never literal.
 _XARGS_INPUT = "\\xargs-input"
 _GATED_PATHS = (["pr", "merge"], ["pr", "create"], ["pr", "edit"])
-_MAX_DEPTH = 3
 
 Tokenize = Callable[[str], "list[list[str]] | None"]
 Strip = Callable[[list[str]], list[str]]
@@ -309,42 +315,17 @@ def _judge_text(
     protected: tuple[str, ...], moves_dir: bool, depth: int,
 ) -> str | None:
     """Judge *command*, and each command substitution inside it, the same way."""
-    text = prepare(command)
-    segments = tokenize(text)
-    if segments is None:
-        return _UNPARSEABLE if _FALLBACK_RE.search(executable_text(text)) else None
-    for inner in substitutions(text):
-        if depth >= _MAX_DEPTH:
-            if _FALLBACK_RE.search(executable_text(inner)):
-                return _UNREAD_GH
+    memo: dict = {}
+    for item in walk(command, tokenize, depth):
+        if item.parsed is None:
+            # Past the depth limit, or a line the tokenizer cannot read.
+            if _FALLBACK_RE.search(executable_text(item.text)):
+                return _UNREAD_GH if item.too_deep else _UNPARSEABLE
             continue
-        why = _judge_text(inner, tokenize, strip, cwd, protected, moves_dir, depth + 1)
+        why = _judge(item.text, item.parsed, strip, cwd, protected, moves_dir, memo)
         if why:
             return why
-    return _judge(text, segments, strip, cwd, protected, moves_dir)
-
-
-def _peel(words: list[str], strip: Strip) -> tuple[list[str], bool]:
-    """*words* without leading keywords and wrappers; True if xargs feeds them."""
-    from_xargs = False
-    while words:
-        name = Path(words[0]).name
-        if words[0] in _KEYWORDS:
-            words = words[1:]
-        elif name in _WRAPPERS:
-            takes_value = _WRAPPERS[name]
-            words = words[1:]
-            while words and words[0].startswith("-") and words[0] != "-":
-                flag = words.pop(0)
-                if flag in takes_value and words:
-                    words.pop(0)
-            if name == "timeout" and words:
-                words = words[1:]  # the duration
-            from_xargs = from_xargs or name == "xargs"
-            words = strip(words)
-        else:
-            break
-    return words, from_xargs
+    return None
 
 
 def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
@@ -357,12 +338,12 @@ def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
     """
     if not stripped:
         return None
-    if Path(stripped[0]).name == "gh":
+    if command_name(stripped[0]) == "gh":
         return stripped[1:], 0
     lead = 2 if stripped[:2] == ["uv", "run"] else 0
     if (
         len(stripped) > lead + 2
-        and Path(stripped[lead]).name == "maverick"
+        and command_name(stripped[lead]) == "maverick"
         and stripped[lead + 1:lead + 3] == ["gh-app", "gh"]
     ):
         start = lead + 3
@@ -374,25 +355,25 @@ def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
 
 def _judge(
     command: str, segments: list[list[str]], strip: Strip, cwd: Path,
-    protected: tuple[str, ...], moves_dir: bool,
+    protected: tuple[str, ...], moves_dir: bool, memo: dict,
 ) -> str | None:
     lit = _Literal(command)
     taint = _Taint()
     for words in segments:
-        peeled, from_xargs = _peel(strip(words), strip)
+        peeled, from_xargs = peel(strip(words), strip)
         call = _gh_call(peeled)
         offset = len(words) - len(peeled)
         if call is not None:
             args = call[0] + ([_XARGS_INPUT] if from_xargs else [])
-            ctx = _context(words[:offset], not moves_dir, taint)
-            why = _reason(args, ctx, cwd, protected, lit)
+            ctx = _context(words[:offset], not moves_dir, taint, cwd, memo)
+            why = _reason(args, ctx, protected, lit)
             if why:
                 return why
         gh_word = offset + call[1] if call is not None else -1
         for i, word in enumerate(words):
             # A gh the peeling did not reach (an unknown wrapper): ask only
             # if it runs a verb that can merge, open or retarget.
-            if i != gh_word and Path(word).name == "gh":
+            if i != gh_word and command_name(word) == "gh":
                 path = _command_path(words[i + 1:])[1]
                 if path[:2] in _GATED_PATHS or path[:1] == ["api"]:
                     return _UNREAD_GH
@@ -463,7 +444,7 @@ def _command_path(args: list[str]) -> tuple[list[str], list[str], list[str]]:
 
 
 def _reason(
-    args: list[str], ctx: _Context, cwd: Path, protected: tuple[str, ...], lit: _Literal,
+    args: list[str], ctx: _Context, protected: tuple[str, ...], lit: _Literal,
 ) -> str | None:
     head_args, path, rest = _command_path(args)
     head = parse(head_args, _GLOBAL_VALUES, _GLOBAL_BOOLS)
@@ -480,9 +461,9 @@ def _reason(
         return UNREADABLE
 
     if path == ["pr", "merge"]:
-        return _merge(head, parse(rest, _MERGE_VALUES, _MERGE_BOOLS), ctx, cwd, protected, lit)
+        return _merge(head, parse(rest, _MERGE_VALUES, _MERGE_BOOLS), ctx, protected, lit)
     if path == ["pr", "create"]:
-        return _create(head, parse(rest, _CREATE_VALUES, _CREATE_BOOLS), ctx, cwd, protected, lit)
+        return _create(head, parse(rest, _CREATE_VALUES, _CREATE_BOOLS), ctx, protected, lit)
     if path == ["pr", "edit"]:
         parsed = parse(rest, _EDIT_VALUES, _EDIT_BOOLS)
         base = parsed.one("base")
@@ -490,10 +471,7 @@ def _reason(
             return UNREADABLE
         return None if base is None else base_reason("gh pr edit --base", base, protected)
     if path == ["api"]:
-        return api_reason(
-            head, parse(rest, API_VALUES, API_BOOLS), ctx, protected, lit,
-            lambda query: _gh_output(cwd, query, ctx.env),
-        )
+        return api_reason(head, parse(rest, API_VALUES, API_BOOLS), ctx, protected, lit, ctx.lookup)
     return None
 
 
@@ -510,10 +488,9 @@ def _repo(head: Parsed, parsed: Parsed, lit: _Literal) -> tuple[str | None, bool
 
 
 def _merge(
-    head: Parsed, parsed: Parsed, ctx: _Context, cwd: Path,
-    protected: tuple[str, ...], lit: _Literal,
+    head: Parsed, parsed: Parsed, ctx: _Context, protected: tuple[str, ...], lit: _Literal,
 ) -> str | None:
-    if "disable-auto" in parsed.booleans:
+    if "disable-auto" in parsed.booleans or "help" in head.booleans | parsed.booleans:
         return None
     repo, unreadable = _repo(head, parsed, lit)
     # An unknown flag may have swallowed the selector: ask.
@@ -531,13 +508,14 @@ def _merge(
     query = ["pr", "view", *(["-R", repo] if repo else [])]
     query += ["--json", "baseRefName", "--jq", ".baseRefName"]
     query += ["--", selector] if selector else []
-    return base_reason("gh pr merge", _gh_output(cwd, query, ctx.env), protected)
+    return base_reason("gh pr merge", ctx.lookup(query), protected)
 
 
 def _create(
-    head: Parsed, parsed: Parsed, ctx: _Context, cwd: Path,
-    protected: tuple[str, ...], lit: _Literal,
+    head: Parsed, parsed: Parsed, ctx: _Context, protected: tuple[str, ...], lit: _Literal,
 ) -> str | None:
+    if "help" in head.booleans | parsed.booleans:
+        return None
     repo, unreadable = _repo(head, parsed, lit)
     base = parsed.one("base")
     if unreadable or key_flag_confusion(parsed) or (base is not None and not lit(base)):
@@ -549,4 +527,4 @@ def _create(
         return unresolved("gh pr create")
     query = ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
     query += ["--", repo] if repo else []
-    return base_reason("gh pr create", _gh_output(cwd, query, ctx.env), protected)
+    return base_reason("gh pr create", ctx.lookup(query), protected)

@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Protocol
 
 # ---------------------------------------------------------------------------
 # Reasons
@@ -85,6 +85,11 @@ class Parsed:
         return vals[-1] if vals else None
 
 
+#: The spellings pflag's ``strconv.ParseBool`` accepts.
+_TRUE_VALUES = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+_FALSE_VALUES = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+
 def parse(args: list[str], value_flags: dict[str, str], bool_flags: dict[str, str]) -> Parsed:
     """Split *args* into positionals and flags; flags map to a canonical name."""
     out = Parsed()
@@ -110,7 +115,12 @@ def parse(args: list[str], value_flags: dict[str, str], bool_flags: dict[str, st
                     i += 1
                 out.values.setdefault(value_flags[name], []).append(value)
             elif name in bool_flags:
-                out.booleans.add(bool_flags[name])
+                # pflag: --flag=false turns a boolean off; any other value is
+                # not one the guard can trust to mean "on".
+                if not eq or value in _TRUE_VALUES:
+                    out.booleans.add(bool_flags[name])
+                elif value not in _FALSE_VALUES:
+                    out.unknown.append(name)
             else:
                 out.unknown.append(name)
             continue
@@ -169,6 +179,25 @@ API_BOOLS = flags("-i/--include", "--paginate", "--silent", "--slurp", "--verbos
 Lookup = Callable[[list[str]], "str | None"]
 Literal = Callable[[str], bool]
 
+
+class LookupContext(Protocol):
+    """What the commands around a ``gh api`` call allow its lookup to do."""
+
+    @property
+    def env(self) -> dict[str, str]:
+        """Validated ``GH_REPO``/``GH_HOST`` values set inline on the call."""
+        ...
+
+    @property
+    def lookup_allowed(self) -> bool:
+        """False when earlier commands may have changed what a lookup sees."""
+        ...
+
+    @property
+    def known_dir(self) -> bool:
+        """False when the call may run in a directory other than the session's."""
+        ...
+
 #: Resources that can merge, retarget or write a branch. A literal resource
 #: outside this set is never gated.
 _GATED_RESOURCES = frozenset({
@@ -223,7 +252,7 @@ class _Call:
     method: str
     head: Parsed
     parsed: Parsed
-    ctx: Any
+    ctx: LookupContext
     protected: tuple[str, ...]
     lit: Literal
     lookup: Lookup
@@ -243,7 +272,7 @@ class _Call:
 
 
 def api_reason(
-    head: Parsed, parsed: Parsed, ctx: Any, protected: tuple[str, ...],
+    head: Parsed, parsed: Parsed, ctx: LookupContext, protected: tuple[str, ...],
     lit: Literal, lookup: Lookup,
 ) -> str | None:
     """Why a ``gh api`` call needs consent, or ``None``."""
