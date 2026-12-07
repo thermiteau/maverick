@@ -32,6 +32,14 @@ described in `mav-bp-remote-code-review` so the merge is
 gated by an independent check even if a worker's local review fails to
 fire — that workflow is optional and not enforced by preflight.
 
+The preflight output also lists the project's workflow settings (`*`
+marks one the project changed). Each story's `do-issue-solo`
+run reads them itself — how it pushes, groups implementers, gates,
+merges and treats its worktree on eject — so story prompts do not
+repeat or override them. The coordinator reads two: `git_workflow`'s
+merge settings, for a story PR it merges itself (Phase 5d), and
+`worktree.on_eject`.
+
 ## Before You Begin
 
 `$ARGUMENTS` must be the GitHub issue number of a Maverick **epic**
@@ -230,10 +238,15 @@ For each story being worked on (whether as subagent or serially):
      - Walk descendants, apply `blocked-by:#<story>` to each.
      - Cancel any in-flight subagent work for a now-blocked story.
      - Clear the `maverick-bprop` marker when the walk completes.
-4. **On PASS + auto-merge**:
+4. **On PASS + merge** (auto-merge or the direct merge, per
+   `git_workflow.auto_merge`, in the story's Phase 10):
    - Mark story `merged` in epic state.
    - Release the story-level claim.
    - Destroy the worktree.
+5. **On eject**, the story's Phase 11 keeps or destroys its worktree
+   per `worktree.on_eject`. Under `keep` (default) leave it; under
+   `destroy`, if the story could not remove it safely and logged its
+   path, leave it for the human too.
 
 **Draft until the story's agent reports done.** Every story PR is
 opened as a draft (`do-issue-solo` Phase 8), and only that
@@ -244,10 +257,11 @@ changes a story branch — a conflict resolution, a base merge, a
 regenerated migration — it first runs
 `uv run maverick pr ready <repo> <pr> --undo`, and the story goes back
 through `do-issue-solo` Phase 8 step 5 onward. A project
-that merges story PRs through its own queue instead of auto-merge runs
+that merges story PRs through its own queue instead of the story's
+Phase 10 first runs `verification.gate_check_command`, if set, then
 `uv run maverick pr ready <repo> <pr> --expect-head <sha>` immediately
-before `gh pr merge`, so a head that moved since the gates ran is never
-merged.
+before `gh pr merge --<method>` (`git_workflow.merge_method`), so a
+head that moved since the gates ran is never merged.
 
 ### Phase 5e: Wave completion
 

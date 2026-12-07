@@ -22,6 +22,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflows pass it as the dispatch's `effort`. `maxTurns` and
   `omitClaudeMd` have no per-dispatch parameter and cannot be overridden
   per project.
+- **Workflow settings in the project config** (#185). The merge method,
+  auto-merge, App approval, per-task verification and push flags, the
+  gate and gate-check commands, project steps before the PR, implementer
+  grouping and the worktree on eject are keys (`git_workflow.*`,
+  `verification.*`, `implementer.*`, `worktree.on_eject`) that
+  `do-issue-solo`, `do-issue-guided`, `do-epic` and `agent-implementer`
+  read, so a project no longer overrides the skills in prose. Every
+  default is the previous behaviour. `maverick workflow-settings` prints
+  the effective values (`--json`, or one dotted key), `maverick
+  preflight` lists them for the workflow skills with non-defaults
+  marked, and an invalid value falls back to its default with a
+  warning. A grouped implementer returns one result block per task.
+
+### Fixed
+
+- **Re-running `maverick init` keeps the project's other settings.** It
+  used to rewrite the project config with only `modules`,
+  `integration` and `git_workflow`, dropping blocks such as
+  `agent_models` and `scope_guards`. Config healing likewise keeps
+  top-level blocks outside its schema.
 
 ## [5.3.1] - 2026-11-13
 

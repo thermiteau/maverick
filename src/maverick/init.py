@@ -144,11 +144,19 @@ def main(args: Namespace) -> None:
     else:
         git_workflow = _detect_git_workflow()
 
-    config: dict[str, Any] = {
-        "modules": modules,
-        "integration": integration,
-        "git_workflow": git_workflow,
-    }
+    # Every other block (agent_models, scope_guards, verification, ...) is the
+    # project's own setting: carry it over rather than wiping it.
+    config: dict[str, Any] = {}
+    if config_path.exists():
+        try:
+            existing = json.loads(config_path.read_text())
+            if isinstance(existing, dict):
+                config.update(existing)
+        except json.JSONDecodeError:
+            pass
+    config.update(
+        {"modules": modules, "integration": integration, "git_workflow": git_workflow}
+    )
 
     if args.platform:
         config["platform"] = args.platform

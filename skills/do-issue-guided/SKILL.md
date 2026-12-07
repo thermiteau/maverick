@@ -50,6 +50,16 @@ the fresh one is also capped, apply the phase's missing-result rule.
 `uv run maverick agent-effort <agent>`: pass a non-empty result as the
 dispatch's `effort` parameter.
 
+**Workflow settings.** The preflight output lists the project's
+workflow settings (`*` marks one the project changed; `uv run maverick
+workflow-settings` prints them again). This workflow reads the
+`verification` ones: `per_task`, `push_flags`, `gate_command` and
+`pre_pr_commands`. It implements inline and leaves the merge to a
+person, so the `implementer`, `worktree` and merge settings do not apply
+here. The commands come from the project's own reviewed config: run
+each as an ordinary Bash call, output to a log, and never edit the
+config to change them. Unset, each step is exactly as written.
+
 ## Phase 1-2: Understand the Issue and Solution Design (subagent)
 
 Run Phases 1 and 2 as a subagent to keep the main context window clean for implementation.
@@ -102,21 +112,27 @@ Run Phase 3 as a subagent to keep the main context window clean for implementati
 2. For each sub-issue in execution order:
    1. Read the sub-issue description
    2. Implement the change described
-   3. Run verification (lint, typecheck, tests) per the mav-local-verification skill
+   3. Run verification (lint, typecheck, tests) per the mav-local-verification skill (under `verification.per_task: targeted`, only the checks for what the task touched)
    4. Commit with a conventional commit referencing the parent issue
    5. Update the tasks summary comment: mark the sub-issue as complete
    6. Close the sub-issue
-3. After all sub-issues are complete, run the full verification suite
+3. After all sub-issues are complete, run the final verification below
 
 **Otherwise (checklist tasks):**
 
 1. Read the tasks comment on the issue
 2. For each task in order:
    1. Implement the change described
-   2. Run verification (lint, typecheck, tests) per the mav-local-verification skill
+   2. Run verification (lint, typecheck, tests) per the mav-local-verification skill (under `verification.per_task: targeted`, only the checks for what the task touched)
    3. Commit with a conventional commit referencing the issue number
    4. Check the task off durably: `uv run maverick tasks check <repo> $ARGUMENTS <n>`
-3. After all tasks are complete, run the full verification suite
+3. After all tasks are complete, run the final verification below
+
+**Final verification.** First run each `verification.pre_pr_commands`
+entry, if any, and act on what it reports (fix it, or note a one-line
+reason for the PR body). Then, if `verification.gate_command` is set,
+run it as the project's full verification; unset (the default), run the
+full verification suite.
 
 Follow the mav-plan-execution skill for the execution loop, verification discipline (including the canonical retry budget), failure handling, and crash recovery. In guided mode, it will:
 - Provide brief progress checkpoints every 3-4 tasks.
@@ -221,8 +237,8 @@ their commits landed unreviewed.
 
 ## Phase 9: Push and Verify CI
 
-1. Run pre-push verification per the mav-local-verification skill (lint, typecheck, tests). Fix any failures before pushing.
-2. Push the branch to remote.
+1. Run pre-push verification per the mav-local-verification skill (lint, typecheck, tests). Fix any failures before pushing. With `verification.gate_command` set, instead re-run the final verification from Phase 5 only if commits landed since it passed.
+2. Push the branch to remote (under `verification.per_task: targeted`, with `git push <push_flags> -u origin HEAD:refs/heads/<branch>`, since the gate has already run).
 3. Monitor CI per the mav-bp-cicd skill. If CI fails, read the failure logs, fix locally, and push again. Do not proceed until CI passes. (After the PR exists, `uv run maverick pr wait <repo> <pr-num> --checks --timeout 30m` gives a bounded wait.)
 
 ## Phase 10: Update Issue and Create PR

@@ -412,6 +412,12 @@ _VALID_KEYS: dict[str, set[str]] = {
     for section, fields in CONFIG_DEFAULTS.items()
 }
 
+#: ``git_workflow`` keys owned by ``maverick.workflow_settings`` (#185). They
+#: stay out of ``CONFIG_DEFAULTS`` so ``maverick init`` never writes them
+#: unasked, but they are valid keys, so config healing keeps them.
+WORKFLOW_GIT_KEYS = frozenset({"merge_method", "auto_merge", "app_approval"})
+_VALID_KEYS["git_workflow"] |= WORKFLOW_GIT_KEYS
+
 # Maps legacy key names to their current equivalents (within the same section).
 _LEGACY_KEY_MAP: dict[str, dict[str, str]] = {
     "aws": {
@@ -595,7 +601,12 @@ def _load_and_heal(path: Path) -> dict[str, Any]:
         print(f"  - {key}", file=sys.stderr)
 
     # Build a clean config preserving any values that map to current keys.
+    # Top-level blocks outside the schema (modules, agent_models,
+    # scope_guards, verification, ...) belong to other readers: keep them.
     healed = _apply_defaults(raw)
+    for key, value in raw.items():
+        if key not in CONFIG_DEFAULTS:
+            healed[key] = value  # type: ignore[literal-required]
 
     _backup_and_replace(path, healed)
     # Return the healed dict so _apply_defaults in init_config is a no-op merge.
