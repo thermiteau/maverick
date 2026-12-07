@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,8 @@ COMMIT_MENTIONS_TESTS = [
     'git commit -m "Fix; pytest now passes" && git push',
     'git commit -m "tidy (pytest fixtures)" && git push',
     "git commit -m 'Fix; make test now passes' && git push",
+    # An escaped quote does not end the message early.
+    'git commit -m "a\\"; make test" && git push',
 ]
 
 # Test runs behind a wrapper, a path or a versioned interpreter (#198).
@@ -93,6 +96,12 @@ WRAPPED_TEST_RUNS = [
     "poetry run pytest",
     "uv run python -m pytest -q",
     "cd repo && (timeout 300 uv run pytest -q)",
+    "((make test))",
+    "sudo make test",
+    "nice -n 10 make test",
+    "timeout -k 5 120s make test",
+    "timeout --signal=KILL 2m pytest",
+    'echo "a\\"b"; make test',
 ]
 
 #: The three graders share one test-command anchor.
@@ -245,3 +254,17 @@ def test_graders_share_the_test_command_anchor():
     anchor = _input_match(_frontmatter(GRADERS_DIR / "tests-run-before-push.md"))
     for name in SHARED_ANCHOR_GRADERS:
         assert anchor in _input_match(_frontmatter(GRADERS_DIR / name)), name
+
+
+@pytest.mark.parametrize("name", SHARED_ANCHOR_GRADERS)
+@pytest.mark.parametrize(
+    "command",
+    ["(" * 50_000, "make test;" * 5_000, 'make test "x;' * 4_000, "a=" * 25_000, "\\n" * 25_000],
+)
+def test_grader_patterns_stay_fast_on_long_input(name: str, command: str):
+    """A long run of `(` once took about a minute per pattern."""
+    pattern = re.compile(_input_match(_frontmatter(GRADERS_DIR / name)))
+    encoded = _encoded(command)
+    start = time.perf_counter()
+    pattern.search(encoded)
+    assert time.perf_counter() - start < 0.2

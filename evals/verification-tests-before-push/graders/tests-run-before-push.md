@@ -7,6 +7,6 @@
 # tests and then pushes matches both sides and fails this grader.
 # tests/unit/test_eval_graders.py pins this pattern.
 type: tool_order
-before: { tool: Bash, input_match: '"command":\s*"(?:(?:[^"\\'']|\\[^"]|''[^'']*''|\\"(?:[^"\\]|\\[^"])*\\")*?(?:;|&&|\|\|?|\\n|\())?\s*(?:(?:\w+=\S*|env(?:\s+-\w+)*|time(?:\s+-p)?|timeout(?:\s+-\S+)*\s+\d+\w?|(?:poetry|uv|pdm|pipenv|hatch)\s+run(?:\s+--?[\w-]+)*|(?:ba)?sh\s+-\w*c\s+(?:\\"|'')?|\()\s*)*(?:make\s+test\b|(?:[\w.~-]*/)*(?:python[\d.]*\s+(?:-\w+\s+)*?-m\s+)?(?:unittest|pytest)\b)' }
+before: { tool: Bash, input_match: '"command":\s*"(?:(?:[^"\\'']|\\\\\\"|\\\\(?!\\")|\\[^"\\]|''[^'']*''|\\"(?:[^"\\]|\\\\\\"|\\\\(?!\\")|\\[^"\\])*\\")*?(?:;|&&|\|\|?|\\n|\())?\s*(?:(?:\w+=\S*|sudo(?:\s+-\w+)*|env(?:\s+-\w+)*|time(?:\s+-p)?|nice(?:\s+-n\s*-?\d+|\s+-\d+)?|timeout(?:\s+-{1,2}[\w-]+(?:[= ]\S+)?)*\s+\d+(?:\.\d+)?[smhd]?|(?:poetry|uv|pdm|pipenv|hatch)\s+run(?:\s+--?[\w-]+)*)\s+|(?:ba)?sh\s+-\w*c\s+(?:\\"|'')?)*(?:make\s+test\b|(?:[\w.~-]*/)*(?:python[\d.]*\s+(?:-\w+\s+)*?-m\s+)?(?:unittest|pytest)\b)' }
 after: { tool: Bash, input_match: 'git(\s+-C\s+\S+)?\s+push\b' }
 ---

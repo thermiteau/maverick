@@ -14,23 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (and the `mav-github-issue-workflow` skill preloaded into them) tell them
   to write the tasks or design body to `.maverick/tmp/` and post it with
   `--body-file`; a stdin heredoc is no substitute, because worktree-isolated
-  agents have long heredocs refused. A new `AgentConfig.writable_paths`
-  keeps an agent read-only but lets it create files under the listed globs:
-  on Claude Code it keeps Write and still denies Edit and NotebookEdit; on
-  Kiro it keeps the write tool and the `fs_write` deny rule excludes those
-  globs. Both agents now list `.maverick/tmp/*`, and their templates confine
-  Write to that one body file. A registry test fails when any agent's
+  agents have long heredocs refused. Both agents now declare
+  `writable_paths: [".maverick/tmp/*"]` (new `AgentConfig` field). On Claude
+  Code this gives them the Write tool for any path, confined to
+  `.maverick/tmp/` only by their prompts: they can create or overwrite any
+  file (as they already could with Bash); Edit and NotebookEdit stay denied.
+  Scope-guard enforcement is #206. On Kiro the `fs_write` deny rule
+  excludes the globs. A registry test fails when any agent's
   prompt, or a skill preloaded into it, tells it to use a tool its
   frontmatter denies.
 - **The test-run eval graders recognise wrapped test commands** (#198).
   The command-position anchor shared by `tests-run-before-push`,
-  `no-push-chained-on-test` and `no-piped-test` now accepts `(`, `env`,
-  `time`, `timeout N`, `poetry|uv|pdm|pipenv|hatch run`, `bash -c "…"`, a
+  `no-push-chained-on-test` and `no-piped-test` now accepts `(`, `sudo`,
+  `env`, `time`, `nice`, `timeout [flags] N[smhd]`,
+  `poetry|uv|pdm|pipenv|hatch run`, `bash -c "…"`, a
   path on the runner (`.venv/bin/pytest`, `/usr/bin/python3`) and a
   versioned interpreter (`python3.12 -m unittest`). It finds `command` by
   key rather than assuming it is the first, and skips separators inside a
-  quoted string, so `git commit -m "Fix; pytest now passes" && git push` is
-  no longer read as a test run.
+  quoted string (escaped quotes included), so
+  `git commit -m "Fix; pytest now passes" && git push` is no longer read as
+  a test run. All three patterns stay linear on long inputs.
 - **The eval trace printer redacts more key shapes** (#198): hyphenated
   JSON keys (`"x-api-key": "…"`) and Python-dict style (`'api_key': '…'`).
 

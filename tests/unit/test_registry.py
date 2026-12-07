@@ -784,10 +784,13 @@ _CLAUDE_TOOLS = (
     "WebFetch", "WebSearch", "Agent", "Task", "TodoWrite", "Skill",
 )
 _TOOL = "(" + "|".join(_CLAUDE_TOOLS) + ")"
-#: "the **Write tool**", "the `Edit` tool", "use NotebookEdit", "with the Write".
+#: "the **Write tool**", "the `Edit` tool", "use NotebookEdit", "run Write on".
+#: Case-sensitive: tool names are capitalised, so prose ("write the file",
+#: "Write the body to") is not an instruction to use a tool.
 _TOOL_INSTRUCTION = re.compile(
     rf"\b{_TOOL}\b[`*]*\s+tool\b"
-    rf"|\b(?:use|using|with|call|via)\s+(?:the\s+)?[`*]*{_TOOL}\b(?![-.])"
+    rf"|\b(?:[Uu]se|[Uu]sing|[Ww]ith|[Cc]all|[Cc]alling|[Vv]ia|[Rr]un|[Rr]unning|[Ii]nvoke)"
+    rf"\s+(?:the\s+)?[`*]*{_TOOL}\b(?![-.])"
 )
 
 
@@ -840,6 +843,13 @@ class TestAgentTemplatesUseOnlyTheirTools:
             ("explore with Glob/Grep/Read", {"Glob"}),
             ("Edit is denied; the Write-tool rule", set()),
             ("read the file, then edit it", set()),
+            ("run Write on `.maverick/tmp/x.md`", {"Write"}),
+            ("call the Write tool once", {"Write"}),
+            ("using Write, create the body", {"Write"}),
+            ("Use `Edit` for the fix", {"Edit"}),
+            ("write the file, then post it", set()),
+            ("Write the body to `.maverick/tmp/`", set()),
+            ("run the tests with make", set()),
         ],
     )
     def test_detector(self, text, tools):
