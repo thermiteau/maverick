@@ -106,6 +106,10 @@ def claude_agent_frontmatter(agent: AgentConfig, description: str) -> dict[str, 
         data["permissionMode"] = opts.permission_mode
     if opts.max_turns is not None:
         data["maxTurns"] = opts.max_turns
+    if opts.effort:
+        data["effort"] = opts.effort
+    if opts.omit_claude_md:
+        data["omitClaudeMd"] = True
     if opts.background:
         data["background"] = True
     if opts.isolation:

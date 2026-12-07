@@ -104,6 +104,15 @@ class TestKiroFrontmatter:
         fm = _frontmatter(_build_agent_frontmatter(agent, KIRO) + "\n")
         assert not {"model", "color", "disallowedTools"} & set(fm)
 
+    def test_turn_and_context_limits_ignored(self):
+        """#186: Claude Code's maxTurns/effort/omitClaudeMd never reach Kiro."""
+        agent = AgentConfig(
+            name="agent-x", description="d",
+            claude=ClaudeAgentOptions(max_turns=30, effort="low", omit_claude_md=True),
+        )
+        fm = _frontmatter(_build_agent_frontmatter(agent, KIRO) + "\n")
+        assert not {"maxTurns", "effort", "omitClaudeMd"} & set(fm)
+
     def test_skill_description_rendered_for_kiro(self):
         skill = SkillConfig(name="s", description="Guards {{ RUNTIME.NAME }}.")
         assert _frontmatter(_build_skill_frontmatter(skill, KIRO) + "\n")["description"] == (

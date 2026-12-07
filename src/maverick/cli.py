@@ -250,6 +250,18 @@ def main():
         "--json", action="store_true", help="Emit JSON instead of plain text"
     )
 
+    # Per-agent effort override for workflow dispatches (#186)
+    agent_effort_parser = subparsers.add_parser(
+        "agent-effort",
+        help="Print the effort an agent should be dispatched at (agent_effort config)",
+    )
+    agent_effort_parser.add_argument(
+        "agent", nargs="?", help="Agent name; omit to list every override"
+    )
+    agent_effort_parser.add_argument(
+        "--json", action="store_true", help="Emit JSON instead of plain text"
+    )
+
     # maverick hook — listed for --help only; main() dispatches it before parsing.
     subparsers.add_parser(
         "hook", help="Run a plugin hook handler on a runtime hook payload (stdin)"
@@ -330,6 +342,13 @@ def main():
         from maverick.agent_model_cli import main as agent_model_main
 
         _sys.exit(agent_model_main(args))
+
+    elif args.command == "agent-effort":
+        import sys as _sys
+
+        from maverick.agent_model_cli import effort_main as agent_effort_main
+
+        _sys.exit(agent_effort_main(args))
 
     elif args.command == "preflight":
         import sys as _sys

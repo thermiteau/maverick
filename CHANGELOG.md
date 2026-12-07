@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Agents carry turn caps, effort and a no-CLAUDE.md planner** (#186).
+  Every dispatched agent sets `maxTurns` from observed dispatches (above
+  the p99 of turns over about 2,250 dispatches on one project; the implementer at 160). The
+  planner sets `effort: low` and `omitClaudeMd: true`, the docs writer
+  `effort: medium`. `do-issue-solo`, `do-issue-guided` and `do-epic`
+  treat an agent that stops at its cap as `status: failure`; for the
+  implementer the story agent checks the worktree for partial work, then
+  dispatches a fresh implementer for the remainder or stops.
+- **Per-project effort overrides.** An `agent_effort` map beside
+  `agent_models`; `maverick agent-effort <agent>` prints it and the
+  workflows pass it as the dispatch's `effort`. `maxTurns` and
+  `omitClaudeMd` have no per-dispatch parameter and cannot be overridden
+  per project.
+
 ## [5.3.1] - 2026-11-13
 
 ### Changed
