@@ -52,6 +52,9 @@ class ToolCall:
     #: subagent cannot be relied on to surface a consent prompt, so the
     #: scope guard treats its calls as autonomous (#167).
     subagent: bool = False
+    #: The agent type of the subagent making the call (namespace stripped);
+    #: empty for the main session or when the runtime does not say.
+    caller: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,8 +120,9 @@ class ClaudeAdapter:
         tool = self._tool(tool_name or "", raw.get("tool_input") or {}, cwd)
         # Claude Code sets agent_id only when the hook fires inside a
         # subagent (agent_type alone also appears for `claude --agent`).
+        agent = self._agent(raw)
         if raw.get("agent_id"):
-            tool = replace(tool, subagent=True)
+            tool = replace(tool, subagent=True, caller=agent or "")
         model = raw.get("model")
         if isinstance(model, dict):  # some payloads carry {"id": ..., ...}
             model = model.get("id")
@@ -127,7 +131,7 @@ class ClaudeAdapter:
             event=event,
             cwd=cwd,
             tool=tool if event in ("tool_call", "tool_done") else None,
-            agent=self._agent(raw),
+            agent=agent,
             model=model if isinstance(model, str) and model else None,
             transcript_path=transcript if isinstance(transcript, str) and transcript else None,
         )

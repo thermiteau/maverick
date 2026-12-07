@@ -2108,7 +2108,8 @@ class TestResolve:
     def test_instance_id_missing_file_is_none(self, guard, tmp_path):
         assert claims.instance_id({}, id_path=tmp_path / "nonexistent") is None
 
-    def test_autonomous_infra_allowed_with_session_auth(self, guard, tmp_path):
+    def test_autonomous_infra_allowed_with_session_auth(self, guard, tmp_path, story_checkout):
+        story_checkout(repo="o/r", branch="feat/1-x")
         (tmp_path / ".maverick").mkdir()
         (tmp_path / ".maverick" / "session-auth.json").write_text(
             json.dumps({"repo": "o/r", "issue": 1, "scopes": ["infra"]})
@@ -2122,10 +2123,11 @@ class TestResolve:
         )
         assert resolved.decision == guard.ALLOW
 
-    def test_interactive_infra_allowed_with_session_auth(self, guard, tmp_path):
+    def test_interactive_infra_allowed_with_session_auth(self, guard, tmp_path, story_checkout):
         """A recorded `infra` grant suppresses the prompt regardless of how the
         run is classified — an interactive (mis)classification must not defeat
         an authorization the user already recorded (issue #130 secondary)."""
+        story_checkout(repo="o/r", branch="feat/1-x")
         (tmp_path / ".maverick").mkdir()
         (tmp_path / ".maverick" / "session-auth.json").write_text(
             json.dumps({"repo": "o/r", "issue": 1, "scopes": ["infra"]})

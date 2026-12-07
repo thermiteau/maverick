@@ -121,8 +121,8 @@ def claude_agent_frontmatter(agent: AgentConfig, description: str) -> dict[str, 
     disallowed = []
     if agent.read_only:
         # writable_paths keeps Write for any path: disallowedTools cannot
-        # path-scope it, so only the prompt confines it (#206). Edit and
-        # NotebookEdit stay denied.
+        # path-scope it, so the scope guard confines it to the globs (#206).
+        # Edit and NotebookEdit stay denied.
         disallowed = [
             t for t in CLAUDE_EDIT_TOOLS if not (agent.writable_paths and t == "Write")
         ]
