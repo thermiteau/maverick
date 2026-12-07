@@ -3,8 +3,10 @@
 A read-only agent that must create the body it posts (the issue analyst and
 planner) keeps its runtime's Write tool, which frontmatter cannot path-scope.
 The scope guard confines its writes to the globs its ``AgentConfig`` declares,
-relative to the checkout: a write whose target, resolved against the working
-directory after ``..`` and symlinks, matches none of them is refused.
+relative to the root of the checkout holding the target (the nearest ``.git``
+file or directory above it): a write whose target, resolved against the
+working directory after ``..`` and symlinks, matches none of them, or lies in
+no checkout, is refused.
 
 The declaration is read from the agent's own ``config.py`` (shipped as
 package data, the file the plugin is rendered from), loaded only when a
@@ -19,6 +21,8 @@ import importlib.util
 import re
 from functools import lru_cache
 from pathlib import Path
+
+from maverick.repo_identity import checkout_root
 
 _AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
 _AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -39,30 +43,25 @@ def writable_paths(agent: str) -> tuple[str, ...]:
     return tuple(module.CONFIG.writable_paths)
 
 
-def _checkout_root(cwd: Path) -> Path:
-    """The nearest directory holding ``.git`` (a worktree's own root), else *cwd*."""
-    for directory in (cwd, *cwd.parents):
-        if (directory / ".git").exists():
-            return directory
-    return cwd
-
-
 def refusal(agent: str, path: str, cwd: Path) -> str | None:
     """Why *agent* may not write *path*, or ``None`` if it may (or has no limit)."""
     globs = writable_paths(agent) if agent else ()
     if not globs:
         return None
-    here = cwd.resolve()
-    root = _checkout_root(here)
     try:
-        rel = (here / path).resolve().relative_to(root).as_posix()
-    except (ValueError, OSError, RuntimeError):
-        rel = None  # outside the checkout, or unresolvable (a symlink loop)
-    if rel is not None and any(fnmatch.fnmatchcase(rel, g) for g in globs):
-        return None
+        target = (cwd.resolve() / path).resolve()
+    except (OSError, RuntimeError):
+        target = None  # unresolvable (a symlink loop)
+    # Measured from the checkout holding the target, so an agent whose cwd is
+    # the main checkout may write into a story worktree's .maverick/tmp/.
+    root = checkout_root(target) if target is not None else None
+    if root is not None and target is not None:
+        rel = target.relative_to(root).as_posix()
+        if any(fnmatch.fnmatchcase(rel, g) for g in globs):
+            return None
     allowed = ", ".join(globs)
     return (
-        f"{agent} may write only under {allowed} (relative to the checkout, "
-        f"{root}); {path} is outside. Write the file there instead, for "
+        f"{agent} may write only under {allowed}, relative to the root of a "
+        f"git checkout; {path} is outside. Write the file there instead, for "
         f"example {globs[0].replace('*', 'body.md')}."
     )

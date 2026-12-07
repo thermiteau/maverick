@@ -48,15 +48,50 @@ class TestWatchQuotedScript:
     def test_harmless_scripts_allow(self, command):
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
-    @pytest.mark.parametrize("flag", ["-x", "--exec", "-tx"])
+    @pytest.mark.parametrize("flag", ["-x", "--exec", "-tx", "-n 5 -x", "-xn5"])
     def test_exec_runs_argv_not_a_script(self, flag):
         # With -x the quoted word is a program name, not a script.
-        assert guard._watch_script(["watch", flag, "git push origin main"]) is None
+        words = ["watch", *flag.split(), "git push origin main"]
+        assert guard._watch_scripts(words) == []
         assert guard.decide(_bash(f"watch {flag} 'git status'")).decision == guard.ALLOW
         asks_then_denies(guard, f"watch {flag} git push --force")
 
     def test_not_watch(self):
-        assert guard._watch_script(["timeout", "5", "git", "status"]) is None
+        assert guard._watch_scripts(["timeout", "5", "git", "status"]) == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "watch -q 3 git push origin main",
+            "watch --equexit 3 'git push --force'",
+            "watch -s shots 'git push origin main'",
+            "watch --shotsdir=shots git reset --hard",
+            "watch -d=permanent git push --force",
+            "watch --differences=permanent 'git push origin main'",
+            "watch -Z 9 git push --force",
+            "watch -x -q 3 git push --force",
+            "watch -n 5 -q 3 'git push origin main'",
+        ],
+    )
+    def test_unknown_options_fail_closed(self, command):
+        asks_then_denies(guard, command)
+
+    def test_unknown_options_fail_closed_for_gh(self, gh_base):
+        gh_base("main")
+        asks_then_denies(guard, "watch -q 3 gh pr merge 1")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "watch -q 3 git status",
+            "watch -s shots 'git log -1'",
+            "watch -n 5 -t -d git status",
+            "watch --interval=2 --no-title 'git status'",
+            "watch -tn5 git status",
+        ],
+    )
+    def test_unknown_options_still_allow_harmless_commands(self, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
 
 class TestPlainReadAssignments:

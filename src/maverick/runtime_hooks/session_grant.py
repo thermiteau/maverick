@@ -1,22 +1,27 @@
-"""The scopes a worktree's recorded grant may unlock (#204).
+"""The scopes a recorded grant may unlock for one write (#204).
 
 ``maverick coord authorize`` records a verified grant in
 ``.maverick/session-auth.json`` with the repository and issue it was verified
-for. The single form writes it into whatever directory it is run from, so the
-grant is honoured only in a checkout of that repository working on that
-issue:
+for. The guard still finds the grant from the hook's working directory, but
+binds it to the checkout that contains each write *target* (for a call with
+no resolvable target, the working directory's checkout):
 
 - the grant's ``repo`` (``owner/name``; a host or URL prefix is ignored)
-  must equal the ``origin`` remote's ``owner/name``, case-insensitively;
-- its ``issue`` must equal the issue the worktree is for: the number its
-  branch names (``feat/42-x``, ``issue-42``), or, when the branch names
-  none, the number its directory under ``.maverick/worktrees/`` names.
+  must equal the ``owner/name`` of that checkout's ``origin``,
+  case-insensitively. A linked worktree shares its repository's origin;
+  another clone or a nested repository naming a different repository does
+  not match.
+- when that checkout names an issue (its branch, ``feat/42-x`` or
+  ``issue-42``, or else its directory under ``.maverick/worktrees/``), it
+  must equal the grant's ``issue``. A checkout naming no issue (the main
+  checkout on ``develop``, where ``do-issue-solo`` records the grant before
+  its worktree exists) is matched on the repository alone.
 
-A mismatch, or a value on either side that cannot be read, means the grant is
-ignored and the guard judges the call as if there were none, saying why. A
-grant lacking ``repo`` or ``issue`` is checked on the field it has (every
-grant ``coord authorize`` has written records both). Look-ups are local
-(``git``, no network) and made once per hook run.
+A mismatch, or a value that cannot be read, means the grant is ignored and
+the guard judges the call as if there were none, saying why. A grant lacking
+``repo`` or ``issue`` is checked on the field it has (every grant
+``coord authorize`` has written records both). Look-ups are local (``git``,
+no network) and made once per checkout per hook run.
 """
 
 from __future__ import annotations
@@ -27,14 +32,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from maverick.repo_identity import branch_issue, parse_remote_url
+from maverick.repo_identity import branch_issue, checkout_root, parse_remote_url
 
 SESSION_AUTH_REL = ".maverick/session-auth.json"
 
 
 @dataclass(frozen=True)
 class Grant:
-    """The scopes honoured in a directory, and why a grant was ignored."""
+    """The scopes honoured for a call, and why a grant was ignored."""
 
     scopes: frozenset[str] = frozenset()
     #: Set when a grant file holds scopes that are not honoured here.
@@ -59,33 +64,25 @@ def _normalised_repo(value: str) -> str | None:
     return "/".join(parts[-2:]).lower()
 
 
-def _origin_repo(cwd: Path) -> str | None:
-    url = _git(cwd, "remote", "get-url", "origin")
+@lru_cache(maxsize=16)
+def _origin_repo(root: Path) -> str | None:
+    url = _git(root, "remote", "get-url", "origin")
     parsed = parse_remote_url(url) if url else None
     return parsed[1].lower() if parsed else None
 
 
-def _directory_issue(cwd: Path) -> int | None:
-    """The issue a story worktree's directory names (``.maverick/worktrees/issue-42``)."""
-    top = _git(cwd, "rev-parse", "--show-toplevel")
-    if not top:
-        return None
-    root = Path(top)
-    if root.parent.name != "worktrees" or root.parent.parent.name != ".maverick":
-        return None
-    # worktree.create names the directory after the branch, "/" as "__".
-    return branch_issue(root.name.replace("__", "/"))
-
-
-def _worktree_issue(cwd: Path) -> tuple[int | None, str]:
-    """The issue the checkout at *cwd* is for, and what it was read from."""
-    branch = _git(cwd, "symbolic-ref", "--short", "-q", "HEAD")
+@lru_cache(maxsize=16)
+def _checkout_issue(root: Path) -> tuple[int | None, str]:
+    """The issue the checkout at *root* names, and what names it."""
+    branch = _git(root, "symbolic-ref", "--short", "-q", "HEAD")
     if branch and (issue := branch_issue(branch)) is not None:
-        return issue, f"its branch {branch}"
-    issue = _directory_issue(cwd)
-    if issue is not None:
-        return issue, "its worktree directory"
-    return None, f"its branch ({branch or 'detached HEAD'}) and directory name no issue"
+        return issue, f"branch {branch}"
+    if root.parent.name == "worktrees" and root.parent.parent.name == ".maverick":
+        # worktree.create names the directory after the branch, "/" as "__".
+        issue = branch_issue(root.name.replace("__", "/"))
+        if issue is not None:
+            return issue, f"worktree directory {root.name}"
+    return None, ""
 
 
 def _grant_issue(value: object) -> int | None:
@@ -98,33 +95,49 @@ def _grant_issue(value: object) -> int | None:
     return None
 
 
-def _mismatch(raw: dict, cwd: Path) -> str | None:
-    """Why the grant in *raw* does not belong to the checkout at *cwd*."""
+def _mismatch(raw: dict, root: Path | None, what: str) -> str | None:
+    """Why the grant in *raw* does not cover a write into checkout *root*."""
+    if root is None:
+        return f"{what} is in no git checkout"
     if "repo" in raw:
         recorded = raw["repo"]
         want = _normalised_repo(recorded) if isinstance(recorded, str) else None
         if want is None:
             return f"its repo {recorded!r} cannot be read"
-        here = _origin_repo(cwd)
+        here = _origin_repo(root)
         if here is None:
-            return f"it is for {want}, but this checkout's origin cannot be read"
+            return f"it is for {want}, but the origin of {root} cannot be read"
         if here != want:
-            return f"it is for {want}, but this checkout's origin is {here}"
+            return f"it is for {want}, but {what} is in a checkout of {here}"
     if "issue" in raw:
         want_issue = _grant_issue(raw["issue"])
         if want_issue is None:
             return f"its issue {raw['issue']!r} cannot be read"
-        issue, source = _worktree_issue(cwd)
-        if issue is None:
-            return f"it is for #{want_issue}, but {source}"
-        if issue != want_issue:
-            return f"it is for #{want_issue}, but this worktree is for #{issue} ({source})"
+        issue, source = _checkout_issue(root)
+        if issue is not None and issue != want_issue:
+            return f"it is for #{want_issue}, but {what} is in the checkout for #{issue} ({source})"
     return None
 
 
+def _target_roots(cwd: Path, targets: tuple[str, ...]) -> list[tuple[Path | None, str]]:
+    """The checkout of each write target (or of *cwd*), with how to name it."""
+    here = cwd.resolve()
+    if not targets:
+        return [(checkout_root(here), "this checkout")]
+    roots = []
+    for target in targets:
+        try:
+            resolved = (here / target).resolve()
+        except (OSError, RuntimeError):
+            roots.append((None, target))
+            continue
+        roots.append((checkout_root(resolved), target))
+    return roots
+
+
 @lru_cache(maxsize=8)
-def grant(cwd: Path) -> Grant:
-    """The grant recorded under *cwd*, if it belongs to this checkout."""
+def grant(cwd: Path, targets: tuple[str, ...] = ()) -> Grant:
+    """The grant found under *cwd*, if it covers a write to every target."""
     try:
         raw = json.loads((cwd / SESSION_AUTH_REL).read_text())
         scopes = frozenset(str(s) for s in raw.get("scopes", []))
@@ -132,7 +145,8 @@ def grant(cwd: Path) -> Grant:
         return Grant()
     if not scopes:
         return Grant()
-    why = _mismatch(raw, cwd)
-    if why:
-        return Grant(ignored=f"The grant in {SESSION_AUTH_REL} was ignored: {why}.")
+    for root, what in _target_roots(cwd, targets):
+        why = _mismatch(raw, root, what)
+        if why:
+            return Grant(ignored=f"The grant in {SESSION_AUTH_REL} was ignored: {why}.")
     return Grant(scopes)

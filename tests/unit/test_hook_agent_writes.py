@@ -73,6 +73,27 @@ class TestConfined:
         verdict = _decide(_write(".maverick/tmp/out/x.md", checkout))
         assert verdict.decision == scope_guard.DENY
 
+    def test_story_worktree_from_the_main_checkout(self, checkout):
+        story = checkout / ".maverick" / "worktrees" / "feat__42-x"
+        story.mkdir(parents=True)
+        (story / ".git").write_text("gitdir: elsewhere\n")  # a linked worktree's .git file
+        target = story / ".maverick" / "tmp" / "design-42.md"
+        assert _decide(_write(str(target), checkout)).decision == scope_guard.ALLOW
+        rel = ".maverick/worktrees/feat__42-x/.maverick/tmp/design-42.md"
+        assert _decide(_write(rel, checkout)).decision == scope_guard.ALLOW
+        # Elsewhere in the story worktree is still outside.
+        assert _decide(_write(str(story / "src" / "x.py"), checkout)).decision == scope_guard.DENY
+
+    def test_look_alike_below_a_checkout_root(self, checkout):
+        for rel in ("sub/.maverick/tmp/x.md", ".maverick/worktrees/not-a-checkout/.maverick/tmp/x.md"):
+            assert _decide(_write(rel, checkout)).decision == scope_guard.DENY, rel
+
+    def test_target_in_no_checkout(self, tmp_path):
+        loose = tmp_path / "loose"
+        (loose / ".maverick" / "tmp").mkdir(parents=True)
+        call = _write(".maverick/tmp/x.md", loose)
+        assert _decide(call).decision == scope_guard.DENY
+
     def test_namespaced_agent_type(self, checkout):
         call = _write("src/x.py", checkout, agent=f"maverick:{PLANNER}")
         assert _decide(call).decision == scope_guard.DENY

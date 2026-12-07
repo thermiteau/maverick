@@ -94,6 +94,9 @@ class Verdict:
     reason: str = ""
     # True when the rule must deny even in interactive sessions (production).
     always_deny: bool = False
+    #: The infrastructure paths written, relative to the call's cwd, when
+    #: they are known; a recorded grant must cover the checkout of each (#204).
+    paths: tuple[str, ...] = ()
 
 
 _ALLOW = Verdict(ALLOW)
@@ -902,6 +905,7 @@ def decide(call: ToolCall) -> Verdict:
                 ASK,
                 f"{path} is infrastructure (CI/CD, containers, IaC) — "
                 f"explicit authorization required. {INFRA_COVERAGE}",
+                paths=(path,),
             )
         return _ALLOW
 
@@ -1255,7 +1259,7 @@ def _expand_nested(
         if script == _UNKNOWN_SCRIPT:
             unparsed.append(" ".join(seg.words))  # fail closed: coarse check
             continue
-        for text in (script, _watch_script(seg.words)):
+        for text in (script, *_watch_scripts(seg.words)):
             if not text:
                 continue
             tokens = _shell_tokens(text) if depth < _MAX_NESTING else None
@@ -1268,24 +1272,62 @@ def _expand_nested(
     return out, unparsed
 
 
-_WATCH_EXEC_RE = re.compile(r"--exec|-[A-Za-z]*x[A-Za-z0-9.]*")
+#: ``watch`` options that take no value (short letters, and long forms).
+_WATCH_SHORT_RE = re.compile(r"-[bcCdegptwrxhv]+")
+_WATCH_LONG = frozenset(
+    {"--beep", "--color", "--no-color", "--differences", "--errexit", "--chgexit",
+     "--precise", "--no-title", "--no-wrap", "--no-rerun", "--exec", "--help", "--version"}
+)
+#: ``-n 5``, ``-n5``, ``-tn5``, ``--interval=5``.
+_WATCH_INTERVAL_RE = re.compile(r"-[bcCdegptwrxhv]*n[0-9.]+|--interval=[0-9.]+")
+#: How many start positions an unreadable ``watch`` line is tried from.
+_WATCH_MAX_STARTS = 16
 
 
-def _watch_script(words: list[str]) -> str | None:
-    """The script ``watch`` hands to ``sh -c``: its command words, joined.
+def _watch_options(words: list[str]) -> tuple[bool, bool]:
+    """Whether every option before ``watch``'s command is known, and whether
+    one is ``-x``/``--exec``. *words* follow the ``watch`` word."""
+    exec_flag = False
+    i = 0
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        word = words[i]
+        if word == "--":
+            break
+        if word in ("-n", "--interval") or re.fullmatch(r"-[bcCdegptwrxhv]*n", word):
+            exec_flag = exec_flag or "x" in word[1:-1]
+            i += 2
+            continue
+        if word in _WATCH_LONG:
+            exec_flag = exec_flag or word == "--exec"
+        elif _WATCH_SHORT_RE.fullmatch(word) or _WATCH_INTERVAL_RE.fullmatch(word):
+            exec_flag = exec_flag or (not word.startswith("--") and "x" in word)
+        else:
+            return False, exec_flag
+        i += 1
+    return True, exec_flag
 
-    ``watch 'git push origin main'`` runs one quoted word as a script, so the
-    words are read again as one. ``watch -x``/``--exec`` runs them as argv
-    instead, which the plain parse already judges.
+
+def _watch_scripts(words: list[str]) -> list[str]:
+    """The scripts ``watch`` may run, read again as a shell reads them.
+
+    Without ``-x``/``--exec``, ``watch`` hands its words to ``sh -c``, so
+    ``watch 'git push origin main'`` runs one quoted word as a script: the
+    words are joined and read again. With ``-x`` they run as argv, which the
+    plain parse already judges. An option the guard does not know (``-q 3``,
+    ``-s dir``, ``-d=x``) may take a value, so where the command starts is
+    unknown: every start after ``watch`` is tried, so a guarded git or gh
+    command is judged wherever it starts (fail closed).
     """
     peeled, _, via_watch = _unwrapped(words)
-    if not via_watch or not peeled:
-        return None
+    if not via_watch:
+        return []
     prefix = words[: len(words) - len(peeled)]
     last = max(i for i, w in enumerate(prefix) if command_name(w) == "watch")
-    if any(_WATCH_EXEC_RE.fullmatch(w) for w in prefix[last + 1:]):
-        return None
-    return " ".join(peeled)
+    known, exec_flag = _watch_options(words[last + 1:])
+    if known:
+        return [] if exec_flag or not peeled else [" ".join(peeled)]
+    starts = range(last + 1, min(len(words), last + 1 + _WATCH_MAX_STARTS))
+    return [" ".join(words[i:]) for i in starts]
 
 
 def _gh_segments(command: str) -> list[list[str]] | None:
@@ -1450,8 +1492,7 @@ def _git_segments_verdict(
         if name in _DIR_CHANGERS:
             shells.change(seg, name, peeled[1:], chdir)
             continue
-        watched = _watch_script(seg.words)
-        if watched and nesting < _MAX_NESTING:
+        for watched in _watch_scripts(seg.words) if nesting < _MAX_NESTING else ():
             verdict = _git_verdict(watched, None if chdir else here, protected, nesting + 1)
             if verdict:
                 return verdict
@@ -1525,6 +1566,7 @@ def _shell_verdict(
     verdict = _gh_verdict(command, cwd, protected, _moves_dir(segments))
     if verdict:
         return verdict
+    infra: list[str] = []
     for seg in writers:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
@@ -1534,10 +1576,29 @@ def _shell_verdict(
                     f"it may be infrastructure — explicit authorization required. "
                     f"{INFRA_COVERAGE}",
                 )
-            for target in _brace_expand(raw):
-                if _is_infra_path(target):
-                    return _infra_write_verdict(target)
-    return None
+            infra += [t for t in _brace_expand(raw) if _is_infra_path(t)]
+    if not infra:
+        return None
+    verdict = _infra_write_verdict(infra[0])
+    # Where a target is relative to a directory the line moves to, the grant
+    # is judged against the cwd's checkout instead.
+    if not _dir_unknown(writers) and not any(re.search(r"[$`~*?\[]", t) for t in infra):
+        verdict.paths = tuple(dict.fromkeys(infra))
+    return verdict
+
+
+def _dir_unknown(segments: list[_Segment]) -> bool:
+    """A command on the line runs somewhere other than the call's cwd."""
+    for seg in segments:
+        words, _, chdir = _peeled(seg)
+        if chdir or (words and command_name(words[0]) in _DIR_CHANGERS):
+            return True
+        if words and command_name(words[0]) == "git" and any(
+            w == "-C" or w.startswith("--git-dir") or w.startswith("--work-tree")
+            for w in words[1:]
+        ):
+            return True
+    return False
 
 
 def _coarse_shell_verdict(
@@ -1593,7 +1654,7 @@ def resolve(verdict: Verdict, call: ToolCall, env: dict[str, str]) -> Verdict:
     # must not defeat an authorization the user has already recorded.
     reason = verdict.reason
     if "infrastructure" in reason:
-        recorded = session_grant.grant(cwd)
+        recorded = session_grant.grant(cwd, verdict.paths)
         if "infra" in recorded.scopes:
             return _ALLOW
         if recorded.ignored:

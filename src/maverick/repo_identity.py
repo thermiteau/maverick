@@ -12,6 +12,7 @@ Pure stdlib and import-light: the scope guard runs on every tool call.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 #: The issue a story branch is for, read from the branch's last path
 #: component: ``feat/42-export`` and ``issue-42`` are #42.
@@ -33,6 +34,21 @@ def parse_remote_url(url: str) -> tuple[str, str] | None:
     if not m:
         return None
     return m.group("host").lower(), f"{m.group('owner')}/{m.group('name')}"
+
+
+def checkout_root(path: Path) -> Path | None:
+    """The nearest directory at or above *path* holding a ``.git`` entry.
+
+    A linked worktree's ``.git`` is a file, so its own root is found, not
+    the main checkout's. ``None`` when *path* is in no checkout.
+    """
+    for directory in (path, *path.parents):
+        try:
+            if (directory / ".git").exists():
+                return directory
+        except OSError:
+            return None
+    return None
 
 
 def branch_issue(branch: str) -> int | None:

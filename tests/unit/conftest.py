@@ -115,9 +115,12 @@ def _fresh_grant_lookups():
     """The grant look-up is memoised per hook run; each test is a new run."""
     from maverick.runtime_hooks import session_grant
 
-    session_grant.grant.cache_clear()
+    caches = (session_grant.grant, session_grant._origin_repo, session_grant._checkout_issue)
+    for cached in caches:
+        cached.cache_clear()
     yield
-    session_grant.grant.cache_clear()
+    for cached in caches:
+        cached.cache_clear()
 
 
 def _git(cwd, *args: str) -> None:
