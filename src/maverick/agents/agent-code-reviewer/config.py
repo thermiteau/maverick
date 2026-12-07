@@ -30,5 +30,7 @@ CONFIG = AgentConfig(
         # cost-conscious session would silently weaken the highest-stakes
         # judgment in the system. Pin a strong model explicitly.
         model="opus",
+        # Turn caps sit above the p99 of observed dispatches (#186).
+        max_turns=60,
     ),
 )

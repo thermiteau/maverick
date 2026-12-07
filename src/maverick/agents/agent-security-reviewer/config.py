@@ -26,5 +26,7 @@ CONFIG = AgentConfig(
         # Like the code reviewer, the security gate must not inherit a
         # cheaper caller model. Pin a strong model explicitly.
         model="opus",
+        # Turn caps sit above the p99 of observed dispatches (#186).
+        max_turns=80,
     ),
 )

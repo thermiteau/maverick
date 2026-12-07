@@ -11,8 +11,11 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict
+
+from maverick.models import AGENT_EFFORT_LEVELS
 
 # Project-level config directory, per CLAUDE.md
 PROJECT_CONFIG_DIR = Path(".maverick")
@@ -920,6 +923,38 @@ def read_agent_models(path: Path | None = None) -> dict[str, str]:
     key of a section as fixed, so arbitrary agent names would read as
     unknown keys and config healing would drop them.
     """
+    return _read_agent_map(
+        "agent_models", lambda v: bool(_AGENT_MODEL_RE.match(v)), "a model name", path
+    )
+
+
+
+def read_agent_effort(path: Path | None = None) -> dict[str, str]:
+    """Read the ``agent_effort`` map: agent name → effort to dispatch it at.
+
+    The project-level override of an agent's frontmatter ``effort`` (#186).
+    Plugin agent frontmatter is static, so the override works the way
+    ``agent_models`` does: workflow skills pass the value as the dispatch's
+    ``effort`` parameter, which beats the frontmatter field. ``maxTurns``
+    and ``omitClaudeMd`` have no per-dispatch parameter, so no config map
+    can override them. Same layering and ``inherit`` rule as
+    :func:`read_agent_models`, and kept out of ``CONFIG_DEFAULTS`` for the
+    same reason.
+    """
+    return _read_agent_map(
+        "agent_effort", lambda v: v in AGENT_EFFORT_LEVELS, "an effort level", path
+    )
+
+
+def _read_agent_map(
+    key: str, valid: Callable[[str], bool], what: str, path: Path | None
+) -> dict[str, str]:
+    """Merge a per-agent ``{agent: value}`` map, user layer then repo layer.
+
+    The repo wins by key; ``inherit`` (or an empty string) removes an entry,
+    so a repo can undo a user-level choice. Invalid values are dropped with
+    a warning rather than passed on to a dispatch.
+    """
     target = path or project_config_path()
     layers = [
         _load_json(SYSTEM_CONFIG_FILE) if SYSTEM_CONFIG_FILE.exists() else {},
@@ -927,19 +962,19 @@ def read_agent_models(path: Path | None = None) -> dict[str, str]:
     ]
     result: dict[str, str] = {}
     for raw in layers:
-        block = raw.get("agent_models") if isinstance(raw, dict) else None
+        block = raw.get(key) if isinstance(raw, dict) else None
         if not isinstance(block, dict):
             continue
-        for agent, model in block.items():
-            if not isinstance(agent, str) or not isinstance(model, str):
+        for agent, value in block.items():
+            if not isinstance(agent, str) or not isinstance(value, str):
                 continue
-            if model in ("", "inherit"):
+            if value in ("", "inherit"):
                 result.pop(agent, None)
-            elif _AGENT_MODEL_RE.match(model):
-                result[agent] = model
+            elif valid(value):
+                result[agent] = value
             else:
                 print(
-                    f"warning: agent_models.{agent} = {model!r} is not a model name; ignored",
+                    f"warning: {key}.{agent} = {value!r} is not {what}; ignored",
                     file=sys.stderr,
                 )
     return result

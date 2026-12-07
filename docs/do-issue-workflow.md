@@ -242,6 +242,37 @@ A project can run each dispatched agent on a different model with an `agent_mode
 
 Before each dispatch the workflow runs `maverick agent-model <agent>` and passes a non-empty result as the dispatch's `model` override; an unrouted agent keeps its own pinned model or inherits the caller's. `inherit` removes a user-level route for one repo. Report rows for a routed agent record the routed model. The analyst, planner and docs writer run well on a cheaper model. Leave the reviewers and the implementer, whose work decides what merges, on the strongest one: `agent-code-reviewer` is pinned to a strong model for that reason, and a route overrides the pin.
 
+### Turn caps, effort and project instructions per agent
+
+Each agent's frontmatter sets `maxTurns`, and some set `effort` or `omitClaudeMd` (#186):
+
+| Agent | `maxTurns` | `effort` | `omitClaudeMd` |
+| --- | ---: | --- | --- |
+| `agent-implementer` | 160 | default | no |
+| `agent-issue-analyst` | 100 | default | no |
+| `agent-security-reviewer` | 80 | default | no |
+| `agent-tech-docs-writer` | 80 | `medium` | no |
+| `agent-code-reviewer` | 60 | default | no |
+| `agent-github-issue-planner` | 30 | `low` | yes |
+| `agent-session-reviewer` | none | default | no |
+
+The caps sit above the 99th percentile of turns observed over about 2,250 dispatches on one project, so they bound a runaway rather than cut off a long task. An agent that stops at its cap returns output marked partial; the workflows treat that as `status: failure`, never as done. For an implementer, the story agent checks the worktree for partial work and dispatches one fresh implementer for the remainder, or stops if that one hits the cap too. The planner starts without the project's `CLAUDE.md`, because the design comment and its skills carry most of what it needs. What it loses is the project's conventions for the issues it creates on the sub-issue path. Path-scoped rules still load when it reads matching files, so the workflows pass it any task or issue conventions the design relies on.
+
+A project can override **`effort`** per agent with an `agent_effort` map beside `agent_models`, in the same files and with the same layering and `inherit` rule:
+
+```json
+{
+  "agent_effort": {
+    "agent-implementer": "xhigh",
+    "agent-tech-docs-writer": "low"
+  }
+}
+```
+
+Levels are `low`, `medium`, `high`, `xhigh` and `max`. Before each dispatch the workflow runs `maverick agent-effort` and passes a listed level as the dispatch's `effort` parameter, which takes precedence over the frontmatter (the `CLAUDE_CODE_EFFORT_LEVEL` environment variable beats both).
+
+**`maxTurns` and `omitClaudeMd` cannot be overridden per project.** A plugin's agent frontmatter is fixed when the plugin is built, and the Agent tool takes only `model` and `effort` per dispatch. A copy of an agent under another name in a project's `.claude/agents/` would not help, because the workflows dispatch Maverick's agents by their fixed names. A project that needs different values has to change the default in Maverick, for every project.
+
 ### Code review — binary gate
 
 `agent-code-reviewer` — read-only, pinned to a strong model — runs in two stages against the open PR: **spec compliance** (does this implement what the issue actually asked for?) then **code quality** (correctness, test coverage of changed behaviour, scope discipline, maintainability). Security is explicitly *not* part of this gate — it is handled by the pre-push `do-cybersecurity-review` (Phase 7) and findings are already in the PR body by the time the agent reviews. The verdict is a machine-parsed marker line — `MAVERICK_VERDICT: PASS` or `MAVERICK_VERDICT: FAIL`, nothing in between — and a missing or ambiguous marker is treated as FAIL: the gate fails safe.

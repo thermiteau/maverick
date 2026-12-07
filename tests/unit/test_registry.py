@@ -172,6 +172,24 @@ class TestBuildAgentFrontmatter:
         assert parsed["mcpServers"] == {"github": {"type": "http"}}
         assert parsed["hooks"] == {"Stop": []}
 
+    def test_effort_and_omit_claude_md(self):
+        """#186: the fields are emitted in Claude Code's exact camelCase."""
+        agent = AgentConfig(
+            name="agent-limits",
+            description="d",
+            claude=ClaudeAgentOptions(max_turns=30, effort="low", omit_claude_md=True),
+        )
+        parsed = _parse_frontmatter(_build_agent_frontmatter(agent) + "\n")
+        assert parsed["maxTurns"] == 30
+        assert parsed["effort"] == "low"
+        assert parsed["omitClaudeMd"] is True
+
+    def test_limits_omitted_when_unset(self):
+        fm = _build_agent_frontmatter(AgentConfig(name="agent-test", description="d"))
+        assert "maxTurns" not in fm
+        assert "effort" not in fm
+        assert "omitClaudeMd" not in fm
+
     def test_read_only_disallows_edit_tools(self):
         agent = AgentConfig(
             name="agent-ro",
@@ -473,6 +491,21 @@ class TestRealSourceTree:
             assert parsed["description"] == _render_text(agent.description, CLAUDE)
             if agent.skills:
                 assert parsed["skills"] == agent.skills
+
+    def test_dispatched_agents_have_a_turn_cap(self):
+        """#186: every agent a workflow dispatches is bounded. The session
+        reviewer runs in the background, blocks nothing and has no observed
+        dispatches to size a cap from, so it is left uncapped."""
+        for agent in discover_agents():
+            if agent.name == "agent-session-reviewer":
+                continue
+            assert agent.claude.max_turns, agent.name
+
+    def test_only_the_planner_omits_project_instructions(self):
+        """#186: the implementer and reviewers work to the project's
+        CLAUDE.md; only the planner takes everything from its prompt."""
+        omitted = {a.name for a in discover_agents() if a.claude.omit_claude_md}
+        assert omitted == {"agent-github-issue-planner"}
 
     def test_reference_skills_are_non_invocable_in_output(self):
         """The bp reference tier must actually ship non-invocable."""

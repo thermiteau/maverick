@@ -22,5 +22,13 @@ CONFIG = AgentConfig(
         color="green",
         # Mechanical decomposition of an existing design — a haiku-class task.
         model="haiku",
+        max_turns=30,
+        effort="low",
+        # The design comment and the skills listed above carry most of what
+        # it needs. It loses the project's conventions for the issues it
+        # creates on the sub-issue path (path-scoped rules still load when it
+        # reads matching files), so the workflows pass those conventions in
+        # the dispatch prompt.
+        omit_claude_md=True,
     ),
 )
