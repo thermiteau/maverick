@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Protocol
 
 # ---------------------------------------------------------------------------
 # Reasons
@@ -169,6 +169,25 @@ API_BOOLS = flags("-i/--include", "--paginate", "--silent", "--slurp", "--verbos
 Lookup = Callable[[list[str]], "str | None"]
 Literal = Callable[[str], bool]
 
+
+class LookupContext(Protocol):
+    """What the commands around a ``gh api`` call allow its lookup to do."""
+
+    @property
+    def env(self) -> dict[str, str]:
+        """Validated ``GH_REPO``/``GH_HOST`` values set inline on the call."""
+        ...
+
+    @property
+    def lookup_allowed(self) -> bool:
+        """False when earlier commands may have changed what a lookup sees."""
+        ...
+
+    @property
+    def known_dir(self) -> bool:
+        """False when the call may run in a directory other than the session's."""
+        ...
+
 #: Resources that can merge, retarget or write a branch. A literal resource
 #: outside this set is never gated.
 _GATED_RESOURCES = frozenset({
@@ -223,7 +242,7 @@ class _Call:
     method: str
     head: Parsed
     parsed: Parsed
-    ctx: Any
+    ctx: LookupContext
     protected: tuple[str, ...]
     lit: Literal
     lookup: Lookup
@@ -243,7 +262,7 @@ class _Call:
 
 
 def api_reason(
-    head: Parsed, parsed: Parsed, ctx: Any, protected: tuple[str, ...],
+    head: Parsed, parsed: Parsed, ctx: LookupContext, protected: tuple[str, ...],
     lit: Literal, lookup: Lookup,
 ) -> str | None:
     """Why a ``gh api`` call needs consent, or ``None``."""

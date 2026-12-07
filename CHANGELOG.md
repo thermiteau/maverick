@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The scope guard judges a commit or push in the directory git runs in**
+  (#195). After `cd`, `pushd` or `git -C` with a literal path it reads that
+  checkout's branch, so `cd app && git commit` on a feature branch is no
+  longer refused from a session on `main`, and `cd <checkout-on-main> &&
+  git commit` from a feature-branch session now asks. When the directory
+  cannot be resolved (a variable, `cd -`, `popd`, a missing path), a commit
+  or a push without an explicit refspec asks.
+- **Git commands behind a wrapper, keyword, substitution or continuation
+  line reach the git rules** (#193). The shell reading the `gh` rule gained
+  in #189 (continuations joined as bash joins them, heredoc bodies ignored,
+  keywords and wrappers such as `if`, `!`, `{`, `timeout`, `nice`, `xargs`
+  peeled, command substitutions judged recursively) now lives in
+  `runtime_hooks/shell_shape.py` and feeds the protected-branch and
+  destructive-git rules too. Heredoc commit messages that mention
+  `git push origin main` no longer ask. A git subcommand held in a variable
+  or ANSI-C quoting is a documented limit, not asked.
+- **`git checkout <ref> -- <path>` and `git restore --source <ref> <path>`**
+  onto an infrastructure path or a `.maverick/` file get the verdict an edit
+  to that path gets (from #171).
+- **Pull-request rule follow-ups** (#198): repeated unterminated heredoc
+  openers are scanned in linear time (200 kB took about 27 s); `$((1<<EOF))`
+  is arithmetic, not a heredoc; a heredoc ends only on its exact delimiter
+  line (leading tabs only with `<<-`); a merge seen at two substitution
+  levels is looked up once and `gh pr merge --help` not at all; the
+  `mav-scope-boundaries` wording on `xargs` says what happens; `ctx: Any` in
+  `pr_guard_api.py` is a `Protocol`.
+
 ## [5.4.0] - 2026-12-07
 
 ### Changed

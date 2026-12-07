@@ -39,8 +39,18 @@ targets count: redirect targets (``2>/dev/null`` and ``2>&1`` are not
 writes), the files ``tee``/``sed -i``/``rm``/``truncate``/``touch`` act on,
 the destination of ``cp``/``install``/``ln``, and every path ``mv``/``git
 mv``/``git rm`` touch. Quoted prose — a ``grep`` pattern, a ``--body`` — is
-never a write target. Unparseable commands fall back to the coarse
-substring check.
+never a write target. ``git checkout <ref> -- <path>`` and ``git restore
+--source <ref> <path>`` write the paths they name. Unparseable commands
+fall back to the coarse substring check.
+
+The git rules read the command as bash does (:mod:`.shell_shape`, shared
+with the ``gh`` rule in :mod:`.pr_guard`): continuations joined, heredoc
+bodies dropped, keywords and wrappers (``if``, ``!``, ``timeout 5``,
+``xargs``) peeled, and each command substitution judged like a top-level
+command. A commit or push is judged in the directory git runs in, following
+``cd``, ``pushd`` and ``git -C`` literally; when that directory cannot be
+known, the branch is treated as protected (#195). Like the ``gh`` rule, they
+guard against accidents, not a command assembled to avoid them.
 
 Engineering contract: pure stdlib, deterministic, and it must never crash
 the session — any internal error fails open (allow) with a warning on
@@ -59,10 +69,12 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
-from maverick.runtime_hooks import pr_guard
+from maverick.runtime_hooks import pr_guard, shell_shape
 from maverick.runtime_hooks.adapters import ToolCall
+from maverick.runtime_hooks.shell_shape import command_name
 
 # ---------------------------------------------------------------------------
 # Decisions
@@ -231,11 +243,18 @@ def _shell_tokens(command: str) -> list[str] | None:
     ``>`` or a path inside a quoted argument is never mistaken for a write.
     Newlines are operators too (but survive inside quotes).
     """
+    tokens = _cached_tokens(command)
+    return None if tokens is None else list(tokens)
+
+
+@lru_cache(maxsize=16)
+def _cached_tokens(command: str) -> tuple[str, ...] | None:
+    """The tokenizer itself; the git, gh and write rules all read the same text."""
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=_PUNCT)
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
-        return list(lexer)
+        return tuple(lexer)
     except ValueError:
         return None
 
@@ -250,6 +269,9 @@ class _Segment:
 
     words: list[str]
     redirect_targets: list[str]
+    #: The subshells enclosing it, one id per ``(`` opened: a ``cd`` inside
+    #: ``( … )`` does not outlast the closing parenthesis.
+    scope: tuple[int, ...] = ()
 
 
 def _segments(tokens: list[str]) -> list[_Segment]:
@@ -257,18 +279,31 @@ def _segments(tokens: list[str]) -> list[_Segment]:
     segments: list[_Segment] = []
     words: list[str] = []
     targets: list[str] = []
+    open_parens: list[int] = []
+    opened = 0
+    scope: tuple[int, ...] = ()
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if not _is_operator(tok):
+            if not words and not targets:
+                scope = tuple(open_parens)
             words.append(tok)
             i += 1
             continue
+        for ch in tok:
+            if ch == "(":
+                opened += 1
+                open_parens.append(opened)
+            elif ch == ")" and open_parens:
+                open_parens.pop()
         op = tok.lstrip(";|()\n")
         if op.startswith("<"):
             i += 2  # input redirect / heredoc: skip its operand
             continue
         if ">" in op:
+            if not words and not targets:
+                scope = tuple(open_parens)
             nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
             # N>&M and N>&- duplicate or close a descriptor: not a write.
             if not (op == ">&" and re.fullmatch(r"\d+-?|-", nxt)):
@@ -280,11 +315,11 @@ def _segments(tokens: list[str]) -> list[_Segment]:
             continue
         # A separator (&&, ||, ;, |, &, parentheses, newline).
         if words or targets:
-            segments.append(_Segment(words, targets))
+            segments.append(_Segment(words, targets, scope))
         words, targets = [], []
         i += 1
     if words or targets:
-        segments.append(_Segment(words, targets))
+        segments.append(_Segment(words, targets, scope))
     return segments
 
 
@@ -298,8 +333,8 @@ def _strip_prefix(words: list[str]) -> list[str]:
     while words:
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
             words = words[1:]
-        elif Path(words[0]).name in ("sudo", "env", "command", "nohup", "time"):
-            takes_value = _WRAPPER_VALUE_FLAGS.get(Path(words[0]).name, ())
+        elif command_name(words[0]) in ("sudo", "env", "command", "nohup", "time"):
+            takes_value = _WRAPPER_VALUE_FLAGS.get(command_name(words[0]), ())
             words = words[1:]
             while words and words[0].startswith("-"):
                 flag = words.pop(0)
@@ -352,7 +387,7 @@ def _command_write_targets(words: list[str]) -> list[str]:
     words = _strip_prefix(words)
     if not words:
         return []
-    cmd, args = Path(words[0]).name, words[1:]
+    cmd, args = command_name(words[0]), words[1:]
     if cmd == "tee":
         return _positionals(args)
     if cmd in ("rm", "rmdir", "unlink", "touch"):
@@ -397,7 +432,39 @@ def _command_write_targets(words: list[str]) -> list[str]:
         tokens = _git_tokens(words)
         if tokens and tokens[0] in ("rm", "mv"):
             return _positionals(tokens[1:])
+        if tokens and tokens[0] == "checkout":
+            return _checkout_targets(tokens[1:])
+        if tokens and tokens[0] == "restore":
+            return _restore_targets(tokens[1:])
     return []
+
+
+def _checkout_targets(args: list[str]) -> list[str]:
+    """The paths ``git checkout <ref> -- <path>…`` overwrites from *ref*."""
+    if "--" not in args:
+        return []
+    split = args.index("--")
+    has_ref = any(not a.startswith("-") for a in args[:split])
+    return args[split + 1:] if has_ref else []
+
+
+def _restore_targets(args: list[str]) -> list[str]:
+    """The paths ``git restore --source <ref> [--] <path>…`` overwrites.
+
+    Only with a source and the working tree written (not ``--staged``
+    alone): that is the form that copies another ref's file over the path.
+    """
+    has_source = bool(_option_value(args, "-s", "--source")) or any(
+        re.fullmatch(r"-s.+", a) for a in args
+    )
+    if not has_source:
+        return []
+    letters = _short_flags(args)
+    staged = "--staged" in args or "S" in letters
+    worktree = "--worktree" in args or "W" in letters
+    if staged and not worktree:
+        return []
+    return _positionals(args, takes_value=("-s", "--source"))
 
 
 def _git_tokens(sub: str | list[str]) -> list[str] | None:
@@ -463,21 +530,65 @@ def _branch_is_redundant(cwd: Path, branch: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "0"
 
 
-def _git_dir(words: list[str], cwd: Path) -> Path | None:
-    """The directory a git invocation runs in (``-C`` aware); None if unclear."""
+def _git_dir(words: list[str], cwd: Path | None) -> Path | None:
+    """The directory a git invocation runs in (``-C`` aware); None if unclear.
+
+    *cwd* is the directory in effect before it, None when unknown.
+    """
     words = list(words)
     while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
         words = words[1:]
     path = cwd
-    for i, tok in enumerate(words[1:], start=1):
-        if tok == "-C" and i + 1 < len(words):
-            target = words[i + 1]
-            if "$" in target or "`" in target:
-                return None
-            path = path / target
-        elif not tok.startswith("-"):
-            break
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] == "-C" and i + 1 < len(words):
+            path = _resolve_dir(words[i + 1], path)
+            i += 2
+        elif words[i] == "-c":
+            i += 2
+        else:
+            i += 1
     return path
+
+
+#: Characters that make a directory operand something the shell computes.
+_NON_LITERAL_DIR_RE = re.compile(r"[$`*?\[{]")
+
+
+def _resolve_dir(target: str, base: Path | None) -> Path | None:
+    """The existing directory *target* names from *base*; None if unknown.
+
+    Unknown when *target* is not a literal path (a variable, a glob), is
+    relative to an unknown *base*, or does not exist.
+    """
+    if _NON_LITERAL_DIR_RE.search(target) or re.match(r"~[^/]", target):
+        return None
+    try:
+        path = Path(target).expanduser()
+        if not path.is_absolute():
+            if base is None:
+                return None
+            path = base / path
+        return path if path.is_dir() else None
+    except (OSError, RuntimeError, ValueError):
+        return None  # no home directory, a NUL byte, a symlink loop: unknown
+
+
+def _changed_dir(name: str, args: list[str], here: Path | None) -> Path | None:
+    """Where ``cd``/``pushd``/``popd`` *args* leaves the shell; None if unknown.
+
+    ``cd`` alone, ``cd -``, ``popd`` and ``pushd +N`` go to a directory the
+    command line does not name.
+    """
+    if name == "popd":
+        return None
+    while args and args[0] in ("-L", "-P", "-e", "-@", "-n"):
+        args = args[1:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args or args[0] == "-" or re.fullmatch(r"[+-]\d+", args[0]):
+        return None
+    return _resolve_dir(args[0], here)
 
 
 def _short_flags(rest: list[str]) -> set[str]:
@@ -489,13 +600,29 @@ def _short_flags(rest: list[str]) -> set[str]:
     return letters
 
 
+#: Refspecs that push the current branch, whatever it is called.
+_CURRENT_BRANCH_REFS = frozenset({"HEAD", "@"})
+
+
+def _unknown_dir(action: str) -> Verdict:
+    return Verdict(
+        ASK,
+        f"{action} runs after a directory change the guard cannot follow (a variable, "
+        "`cd -`, a missing path), so its branch is treated as protected — use a "
+        "literal path or `git -C <dir>`",
+    )
+
+
 def _check_git(
-    tokens: list[str], cwd: Path, protected: tuple[str, ...], known_dir: bool = True
+    tokens: list[str], cwd: Path | None, protected: tuple[str, ...], from_xargs: bool = False,
 ) -> Verdict | None:
     """Destructive-git and protected-branch rules for one git invocation.
 
-    ``known_dir`` is False when the command changes directory first, so
-    checks that inspect the repository cannot trust ``cwd``.
+    *cwd* is the directory git runs in, or None when the command changed
+    directory in a way the guard cannot resolve (#195): then checks that
+    read the repository cannot run, and a commit, or a push without an
+    explicit refspec, asks. *from_xargs* means ``xargs`` appends arguments
+    the guard cannot see.
     """
     if not tokens:
         return None
@@ -522,12 +649,21 @@ def _check_git(
         if any(t in protected for t in positional[1:]):
             target = next(t for t in positional[1:] if t in protected)
             return Verdict(ASK, f"push targets protected branch {target!r}")
+        explicit = [t for t in positional[1:] if t not in _CURRENT_BRANCH_REFS]
+        if from_xargs and not explicit:
+            return Verdict(
+                ASK, "git push behind xargs takes its refspec from input the guard cannot see"
+            )
+        if cwd is None:
+            return None if explicit else _unknown_dir("git push with no explicit refspec")
         branch = _current_branch(cwd)
         if branch in protected:
             return Verdict(ASK, f"push from protected branch {branch!r}")
         return None
 
     if verb == "commit":
+        if cwd is None:
+            return _unknown_dir("git commit")
         branch = _current_branch(cwd)
         if branch in protected:
             return Verdict(
@@ -544,7 +680,7 @@ def _check_git(
     ):
         branches = [t for t in rest if not t.startswith("-")]
         unsafe = [
-            b for b in branches if not (known_dir and _branch_is_redundant(cwd, b))
+            b for b in branches if not (cwd is not None and _branch_is_redundant(cwd, b))
         ]
         if unsafe or not branches:
             return Verdict(
@@ -668,8 +804,12 @@ def decide(call: ToolCall) -> Verdict:
             return _coarse_shell_verdict(command, cwd, protected)
         verdict = _shell_verdict(segments, cwd, protected, command)
         if verdict is None and expanded is not None and _is_opaque(expanded):
-            # gh was already judged per segment: don't resolve a base twice.
-            coarse = _coarse_shell_verdict(command, cwd, protected, check_gh=False)
+            # git and gh were already judged per command: this pass is for
+            # write targets only (and judging git here again would read the
+            # branch of the session directory after a `cd`, #195).
+            coarse = _coarse_shell_verdict(
+                command, cwd, protected, check_gh=False, check_git=False
+            )
             verdict = coarse if coarse.decision != ALLOW else None
         if verdict and len(segments) > 1 and not verdict.always_deny:
             verdict.reason = verdict.reason.rstrip(".") + (
@@ -843,7 +983,7 @@ def _is_opaque(segments: list[_Segment]) -> bool:
             if seg.words:
                 return True
             continue
-        name = Path(words[0]).name
+        name = command_name(words[0])
         args = words[1:]
         if name in _OPAQUE_COMMANDS:
             return True
@@ -874,7 +1014,7 @@ def _only_plain_reads(segments: list[_Segment]) -> bool:
         words = _strip_prefix(seg.words)
         if not words:
             return False
-        if Path(words[0]).name not in _READ_ONLY_COMMANDS:
+        if command_name(words[0]) not in _READ_ONLY_COMMANDS:
             return False
     return True
 
@@ -889,7 +1029,7 @@ def _hands_file_to_writer(seg: _Segment, rel: str) -> bool:
     words = _strip_prefix(seg.words)
     return bool(
         words
-        and Path(words[0]).name not in _READ_ONLY_COMMANDS
+        and command_name(words[0]) not in _READ_ONLY_COMMANDS
         and words[0] != "git"
         and any(rel in w for w in words[1:])
     )
@@ -936,6 +1076,21 @@ def _shell_c_script(args: list[str]) -> str | None:
     return _UNKNOWN_SCRIPT
 
 
+def _nested_script(words: list[str]) -> str | None:
+    """The script ``bash -c '…'`` or ``eval …`` runs (prefix stripped words).
+
+    ``_UNKNOWN_SCRIPT`` when there is a ``-c`` but no script can be picked out.
+    """
+    if not words:
+        return None
+    name = command_name(words[0])
+    if name in _NESTED_SHELLS:
+        return _shell_c_script(words[1:])
+    if name == "eval":
+        return " ".join(words[1:])
+    return None
+
+
 def _expand_nested(
     segments: list[_Segment], depth: int = 0
 ) -> tuple[list[_Segment], list[str]]:
@@ -948,15 +1103,7 @@ def _expand_nested(
     unparsed: list[str] = []
     for seg in segments:
         out.append(seg)
-        words = _strip_prefix(seg.words)
-        if not words:
-            continue
-        name = Path(words[0]).name
-        script = None
-        if name in _NESTED_SHELLS:
-            script = _shell_c_script(words[1:])
-        elif name == "eval":
-            script = " ".join(words[1:])
+        script = _nested_script(_strip_prefix(seg.words))
         if script == _UNKNOWN_SCRIPT:
             unparsed.append(" ".join(seg.words))  # fail closed: coarse check
             continue
@@ -994,6 +1141,108 @@ def _gh_verdict(
     return Verdict(ASK, why) if why else None
 
 
+_DIR_CHANGERS = frozenset({"cd", "pushd", "popd"})
+_DIR_CHANGE_RE = re.compile(r"(^|[\s;&|(])(cd|pushd|popd)(\s|$)")
+
+
+def _parsed_segments(text: str) -> list[_Segment] | None:
+    tokens = _shell_tokens(text)
+    return None if tokens is None else _segments(tokens)
+
+
+def _peeled(seg: _Segment) -> tuple[list[str], bool, bool]:
+    """The command a segment runs, past assignments, wrappers and keywords.
+
+    Also whether ``xargs`` feeds it, and whether a wrapper option moved it
+    to another directory (``env -C dir``).
+    """
+    peeled, from_xargs = shell_shape.peel(_strip_prefix(seg.words), _strip_prefix)
+    prefix = seg.words[: len(seg.words) - len(peeled)]
+    return peeled, from_xargs, any(shell_shape.CHDIR_FLAG_RE.match(w) for w in prefix)
+
+
+def _moves_dir(segments: list[_Segment]) -> bool:
+    return any(
+        (words := _peeled(seg)[0]) and command_name(words[0]) in _DIR_CHANGERS for seg in segments
+    )
+
+
+def _git_verdict(
+    command: str, cwd: Path | None, protected: tuple[str, ...], nesting: int = 0
+) -> Verdict | None:
+    """The git rules for every git command *command* runs (#193, #195).
+
+    The text is read as bash reads it (:mod:`.shell_shape`: continuations
+    joined, heredoc bodies dropped), and each simple command, behind any
+    wrapper or keyword and inside any command substitution, goes to
+    :func:`_check_git` in the directory it runs in. A line the tokenizer
+    cannot read gets the coarse per-line check instead.
+    """
+    texts = list(shell_shape.walk(command, _parsed_segments))
+    top = texts[-1]
+    if top.parsed is None:
+        return _coarse_git_verdict(top.text, cwd, protected)
+    # A substitution runs wherever the line has got to: unknown after a cd.
+    # (One nested in a substitution that itself changes directory is judged
+    # from the line's directory: a documented limit.)
+    moves = _moves_dir(top.parsed)
+    for text in texts:
+        if text.parsed is None:
+            continue  # nested past the depth limit: a documented limit
+        start = cwd if text.depth == 0 or not moves else None
+        verdict = _git_segments_verdict(text.parsed, start, protected, nesting)
+        if verdict:
+            return verdict
+    return None
+
+
+def _git_segments_verdict(
+    segments: list[_Segment], start: Path | None, protected: tuple[str, ...], nesting: int
+) -> Verdict | None:
+    """Judge each git command in order, following ``cd`` through the line.
+
+    A ``cd`` lasts until the end of the subshell it is in.
+    """
+    dirs: dict[tuple[int, ...], Path | None] = {(): start}
+    for seg in segments:
+        for depth in range(1, len(seg.scope) + 1):
+            # A subshell starts where its parent shell is.
+            dirs.setdefault(seg.scope[:depth], dirs[seg.scope[:depth - 1]])
+        here = dirs[seg.scope]
+        peeled, from_xargs, chdir = _peeled(seg)
+        if not peeled:
+            continue
+        name = command_name(peeled[0])
+        if name in _DIR_CHANGERS:
+            dirs[seg.scope] = None if chdir else _changed_dir(name, peeled[1:], here)
+            continue
+        script = _nested_script(peeled)
+        if script and script != _UNKNOWN_SCRIPT and nesting < _MAX_NESTING:
+            verdict = _git_verdict(script, None if chdir else here, protected, nesting + 1)
+            if verdict:
+                return verdict
+            continue
+        tokens = _git_tokens(peeled)
+        if tokens is not None:
+            git_dir = None if chdir else _git_dir(peeled, here)
+            verdict = _check_git(tokens, git_dir, protected, from_xargs)
+            if verdict:
+                return verdict
+    return None
+
+
+def _coarse_git_verdict(text: str, cwd: Path | None, protected: tuple[str, ...]) -> Verdict | None:
+    """The git rules, line by line, for text the tokenizer cannot read."""
+    here = None if _DIR_CHANGE_RE.search(text) else cwd
+    for sub in _split_subcommands(text):
+        tokens = _git_tokens(sub)
+        if tokens is not None:
+            verdict = _check_git(tokens, here, protected)
+            if verdict:
+                return verdict
+    return None
+
+
 def _shell_verdict(
     segments: list[_Segment], cwd: Path, protected: tuple[str, ...], command: str = ""
 ) -> Verdict | None:
@@ -1016,18 +1265,10 @@ def _shell_verdict(
             seg, GUARD_CONFIG_REL
         ):
             return Verdict(ASK, _GUARD_CONFIG_ASK)
-    moves_dir = any(
-        (w := _strip_prefix(seg.words)) and Path(w[0]).name in ("cd", "pushd", "popd")
-        for seg in segments
-    )
-    for seg in segments:
-        tokens = _git_tokens(seg.words)
-        if tokens is not None:
-            git_cwd = None if moves_dir else _git_dir(seg.words, cwd)
-            verdict = _check_git(tokens, git_cwd or cwd, protected, known_dir=git_cwd is not None)
-            if verdict:
-                return verdict
-    verdict = _gh_verdict(command, cwd, protected, moves_dir)
+    verdict = _git_verdict(command, cwd, protected)
+    if verdict:
+        return verdict
+    verdict = _gh_verdict(command, cwd, protected, _moves_dir(segments))
     if verdict:
         return verdict
     for seg in segments:
@@ -1046,7 +1287,8 @@ def _shell_verdict(
 
 
 def _coarse_shell_verdict(
-    command: str, cwd: Path, protected: tuple[str, ...], check_gh: bool = True
+    command: str, cwd: Path, protected: tuple[str, ...], check_gh: bool = True,
+    check_git: bool = True,
 ) -> Verdict:
     """Fallback for commands shlex cannot parse (unbalanced quotes).
 
@@ -1060,12 +1302,10 @@ def _coarse_shell_verdict(
         return Verdict(DENY, _SESSION_AUTH_DENY, always_deny=True)
     if ".maverick" in command and "config.json" in command and writes:
         return Verdict(ASK, _GUARD_CONFIG_ASK)
-    for sub in _split_subcommands(command):
-        tokens = _git_tokens(sub)
-        if tokens is not None:
-            verdict = _check_git(tokens, cwd, protected)
-            if verdict:
-                return verdict
+    if check_git:
+        verdict = _git_verdict(command, cwd, protected)
+        if verdict:
+            return verdict
     if check_gh:
         # Unparseable: no structured gh pass, only the raw-text backstop.
         verdict = _gh_verdict(command, cwd, protected)
