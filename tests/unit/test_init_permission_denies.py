@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from argparse import Namespace
 from pathlib import Path
+
+import pytest
 
 from maverick.init import (
     PERMISSION_DENY_RULES,
     _missing_permission_denies,
     write_permission_denies,
 )
+from maverick.init import main as init_main
 
 
 def _read_settings(project: Path) -> dict:
@@ -76,3 +80,65 @@ class TestMissingPermissionDenies:
         missing = _missing_permission_denies(tmp_path)
         assert PERMISSION_DENY_RULES[0] not in missing
         assert len(missing) == len(PERMISSION_DENY_RULES) - 1
+
+
+WORKFLOW_RULES = {"Edit(.github/workflows/**)", "Write(.github/workflows/**)"}
+ON = {"autonomous_infra": ["workflow-steps"]}
+
+
+class TestAutonomousInfraSetting:
+    """#169: init leaves the workflow deny rules out while the setting is on."""
+
+    @pytest.mark.parametrize(
+        "guards,expect_workflow_rules",
+        [
+            (None, True),
+            ({}, True),
+            ({"autonomous_infra": []}, True),
+            ({"autonomous_infra": ["bogus"]}, True),
+            (ON, False),
+            ({"autonomous_infra": ["workflow-path-filters"]}, False),
+        ],
+    )
+    def test_write(self, tmp_path: Path, guards, expect_workflow_rules):
+        assert write_permission_denies(tmp_path, guards) is True
+        deny = set(_read_settings(tmp_path)["permissions"]["deny"])
+        assert WORKFLOW_RULES.issubset(deny) is expect_workflow_rules
+        assert "Bash(git push --force*)" in deny
+
+    @pytest.mark.parametrize("guards,expected", [(None, 4), (ON, 2)])
+    def test_missing(self, tmp_path: Path, guards, expected):
+        assert len(_missing_permission_denies(tmp_path, guards)) == expected
+
+    def test_existing_rules_are_not_removed(self, tmp_path: Path):
+        assert write_permission_denies(tmp_path) is True
+        assert write_permission_denies(tmp_path, ON) is False
+        assert WORKFLOW_RULES.issubset(set(_read_settings(tmp_path)["permissions"]["deny"]))
+
+    def test_turning_the_setting_off_restores_them(self, tmp_path: Path):
+        write_permission_denies(tmp_path, ON)
+        assert write_permission_denies(tmp_path, {}) is True
+        assert WORKFLOW_RULES.issubset(set(_read_settings(tmp_path)["permissions"]["deny"]))
+
+    @pytest.mark.parametrize("guards,listed", [({}, True), (ON, False)])
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_init_main_reads_the_project_config(
+        self, tmp_path: Path, monkeypatch, capsys, guards, listed, dry_run
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".maverick").mkdir()
+        (tmp_path / ".maverick" / "config.json").write_text(
+            json.dumps({"scope_guards": guards, "git_workflow": {}})
+        )
+        args = Namespace(
+            override=None, add=None, remove=None, dry_run=dry_run, platform=None,
+            runtime=["claude"],
+        )
+        init_main(args)
+        if dry_run:
+            out = capsys.readouterr().out
+            assert ("Edit(.github/workflows/**)" in out) is listed
+            assert not (tmp_path / ".claude").exists()
+        else:
+            deny = set(_read_settings(tmp_path)["permissions"]["deny"])
+            assert WORKFLOW_RULES.issubset(deny) is listed

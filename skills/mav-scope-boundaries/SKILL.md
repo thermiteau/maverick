@@ -50,6 +50,24 @@ hook blocks an action you believe is authorized:
   them denied, where the runtime's hook reports which agent is writing.
   Write the body you post under `.maverick/tmp/`; there is no consent
   path for writing elsewhere.
+- **Workflow files without a grant:** a project can opt in to
+  `scope_guards.autonomous_infra` in `.maverick/config.json`
+  (`"workflow-steps"`, `"workflow-path-filters"`). The guard then allows an
+  `Edit` or `Write` to an existing `.github/workflows/*.yml` that changes
+  only `run:` steps of existing unprivileged jobs (no `environment`, write
+  permissions, `id-token` or credential references; or, with the second
+  value, only `on.<event>.paths`/`paths-ignore`), and its refusal names the
+  sensitive part that changed (triggers, `permissions`, a `uses:` step, a
+  privileged job, a new credential or untrusted expression, a new job, a
+  job's `needs`, `if` or `runs-on`, ...). A run step you add still runs
+  arbitrary code with what its job has: keep it to the build, test or
+  check the issue asks for. When refused,
+  narrow the edit to the run steps if that still does the job; otherwise
+  the change needs the issue's infra authorization like any other. Shell
+  writes onto workflow files (`sed -i`, `cp`, redirection) and new workflow
+  files always need the grant, and a PR touching `.github/workflows/`
+  still needs a human merge. Never edit `.maverick/config.json` to turn
+  the setting on: that is the project owner's decision.
 - **Destructive git:** ask the user for consent in the current session;
   in autonomous mode there is no consent path — do not work around the
   block.
