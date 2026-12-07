@@ -424,13 +424,13 @@ class TestCheckoutRepository:
         assert fake.calls == {}
 
     @pytest.mark.parametrize(
-        "repo", ["-x/y", "o/-r", "./..", ".x/y", "o/.r", "", " ", "o/r\n"]
+        "repo", ["-x/y", "o/-r", "./..", ".x/y", "o/.", "o/..", "", " ", "o/r\n"]
     )
-    def test_repo_parts_cannot_start_with_dash_or_dot(self, repo):
+    def test_repo_cannot_be_read_as_an_option_or_path(self, repo):
         with pytest.raises(authorize_batch.BatchRequestError):
             authorize_batch.validate_repo(repo)
 
-    @pytest.mark.parametrize("repo", ["o/r", "Owner-1/name.js", "a_b/c-d.e"])
+    @pytest.mark.parametrize("repo", ["o/r", "Owner-1/name.js", "a_b/c-d.e", "acme/.github", "o/.r"])
     def test_ordinary_repo_names_pass(self, repo):
         authorize_batch.validate_repo(repo)
 
