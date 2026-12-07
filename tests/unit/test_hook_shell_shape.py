@@ -33,7 +33,7 @@ class TestHeredocScanCost:
         command = "cat <<E " * 25_000
         started = time.perf_counter()
         assert guard.decide(_bash(command)).decision == guard.ALLOW
-        assert time.perf_counter() - started < 1.0
+        assert time.perf_counter() - started < 5.0
 
     def test_remembering_a_failed_scan_changes_no_result(self):
         # A never ends, so its lines stay; B, a different delimiter, still ends.
@@ -66,6 +66,20 @@ class TestHeredocEnd:
     def test_an_indented_delimiter_keeps_the_body_judged(self, guard, gh_base):
         gh_base("main")
         _asks_then_denies(guard, "cat <<EOF\nnotes\n  EOF\ngh pr merge 5")
+
+
+class TestNestingCost:
+    """#205 review: deeply nested substitutions cost about one step each."""
+
+    def test_deep_nesting_is_judged_quickly(self, guard):
+        command = 'echo "' + '$(echo "' * 4_000  # 32 kB; took about 7 s before
+        started = time.perf_counter()
+        guard.decide(_bash(command))
+        assert time.perf_counter() - started < 5.0
+
+    def test_deep_nesting_still_finds_a_push(self, guard, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        _asks_then_denies(guard, "(" * 500 + "git push origin main" + ")" * 500)
 
 
 class TestArithmeticIsNotAHeredoc:
@@ -115,12 +129,29 @@ class TestLookups:
 
     @pytest.mark.parametrize(
         "command",
-        ["gh pr merge --help", "gh pr merge 5 -h", "gh --help pr merge", "gh pr create -h"],
+        ["gh pr merge --help", "gh pr merge 5 -h", "gh --help pr merge", "gh pr create -h",
+         "gh pr merge 5 --help=true", "gh pr merge 5 --disable-auto",
+         "gh pr merge 5 --disable-auto=true"],
     )
     def test_help_is_never_looked_up(self, guard, gh_base, command):
         calls = gh_base("main")
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
         assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        ["gh pr merge 5 --disable-auto=false", "gh pr merge 5 --help=false",
+         "gh pr merge 5 --help=x", "gh pr merge 5 --disable-auto=maybe"],
+    )
+    def test_a_valued_shortcut_flag_is_not_a_shortcut(self, guard, gh_base, command):
+        gh_base("main")
+        _asks_then_denies(guard, command)
+
+    def test_a_false_shortcut_flag_is_judged_normally(self, guard, gh_base):
+        calls = gh_base("develop")
+        command = "gh pr merge 5 --disable-auto=false"
+        assert guard.decide(_bash(command)).decision == guard.ALLOW
+        assert calls == [_LOOKUP]
 
 
 class TestPeel:

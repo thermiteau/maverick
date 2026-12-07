@@ -155,6 +155,7 @@ class TestBranchAfterDirectoryChange:
         session_main = _checkout(tmp_path / "on-main", "main")
         _checkout(session_main / "app", "feat/1-app")
         session_feat = _checkout(tmp_path / "on-feat", "feat/2-x")
+        (session_feat / "sub").mkdir()
         _checkout(tmp_path / "other-main", "main")
         return session_main, session_feat
 
@@ -181,7 +182,9 @@ class TestBranchAfterDirectoryChange:
             "cd {root}/other-main && git commit -m x",
             "cd ../other-main && git push",
             "cd ../other-main && git push origin HEAD",
-            "cd ../other-main && git push origin feat/2-x",  # pushing from main still asks
+            "cd ../other-main && git push origin $BRANCH",  # no literal destination
+            "pushd ../other-main && pushd ../on-feat; popd && git commit -m x",  # back on main
+            'cd sub && cd "$(git rev-parse --show-toplevel)/../other-main" && git commit -m x',
             "pushd ../other-main && git commit -m x",
             "git -C ../other-main commit -m x",
             "git -C {root}/other-main push",
@@ -213,6 +216,12 @@ class TestBranchAfterDirectoryChange:
             "env -C ../other-main git commit -m x",
             "git -C $REPO commit -m x",
             "cd $REPO 'unbalanced && git commit -m x",
+            'cd "$DIR" && git push origin "$BRANCH"',  # unknown directory and refspec
+            # A cd that may not move the next command's shell (#205 review).
+            "false || cd ../other-main; git commit -m x",
+            "cd ../other-main | cat; git commit -m x",
+            "cd ../other-main & git commit -m x",
+            "pushd ../other-main | cat; git commit -m x",
         ],
     )
     def test_unresolvable_directory_asks_for_commit_and_bare_push(self, guard, dirs, command):
@@ -229,6 +238,14 @@ class TestBranchAfterDirectoryChange:
             "(cd ../other-main && git status) && git commit -m x",  # the cd ends with the subshell
             "(cd ../other-main); (git commit -m x)",
             "cd ../other-main && cd ../on-feat && git commit -m x",
+            "cd ../other-main && git push origin feat/2-x",  # a literal, unprotected destination
+            "git -C ../other-main push origin HEAD:feat/2-x",
+            "cd $REPO && git push origin refs/heads/feat/2-x",
+            "pushd ../other-main >/dev/null && git status && popd && git commit -m x",
+            "pushd ../other-main && pushd ../on-feat && git commit -m x",
+            'cd sub && cd "$(git rev-parse --show-toplevel)" && git commit -m x',
+            "cd sub && cd $(git rev-parse --show-toplevel) && git commit -m x",
+            "cd sub && cd `git rev-parse --show-toplevel` && git commit -m x",
         ],
     )
     def test_unaffected_forms_stay_allowed(self, guard, dirs, command):
@@ -335,6 +352,15 @@ class TestCheckoutOntoProtectedPaths:
             ("git restore --source main -- infra/main.tf", "infra/main.tf"),
             ("git restore --source=HEAD~1 Dockerfile", "Dockerfile"),
             ("git restore -s main --worktree --staged docker-compose.yml", "docker-compose.yml"),
+            # Without `--` (#205 review): every operand after the ref is a path.
+            ("git checkout origin/main Dockerfile", "Dockerfile"),
+            ("git checkout main .github/workflows/ci.yml", ".github/workflows/ci.yml"),
+            ("git checkout HEAD~1 src/app.py infra/main.tf", "infra/main.tf"),
+            # Behind a wrapper or keyword, or in a substitution, as the git rules see it.
+            ("timeout 5 git checkout main -- Dockerfile", "Dockerfile"),
+            ("if true; then git checkout main -- Dockerfile; fi", "Dockerfile"),
+            ('echo "$(git restore --source main Dockerfile)"', "Dockerfile"),
+            ("git checkout main \\\n  -- Dockerfile", "Dockerfile"),
         ],
     )
     def test_infra_paths_ask_like_an_edit(self, guard, command, target):
@@ -362,10 +388,89 @@ class TestCheckoutOntoProtectedPaths:
             "git checkout -- Dockerfile",  # from the index: not a ref copied over
             "git restore Dockerfile",
             "git restore --source main --staged Dockerfile",  # the index only
+            "git checkout main",
+            "git checkout -b feat/y",
+            "git checkout -b feat/y origin/main",  # a start point, not a path
+            "git checkout -B feat/y main",
+            "git checkout --orphan gh-pages main",
+            "timeout 5 git checkout main -- src/app.py",
+            'echo "$(git checkout feat/1-x)"',
         ],
     )
     def test_other_forms_are_unchanged(self, guard, command):
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestPushDestinations:
+    """#205 review: a refspec is judged by its destination, wherever git runs."""
+
+    @pytest.mark.parametrize("branch", ["feat/1-x", "main"])
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push origin HEAD:main",
+            "git push origin feat/1-x:refs/heads/main",
+            "git push origin refs/heads/main",
+            "git push origin @:refs/heads/stable",
+            "cd $REPO && git push origin HEAD:main",
+            "cd $REPO && git push origin feat/1-x:refs/heads/main",
+            "git push origin +feat/1-x",  # a force push
+            "git push origin +feat/1-x:feat/1-x",
+            "git push -o ci.skip origin main",
+        ],
+    )
+    def test_protected_or_forced_destination_asks(self, guard, monkeypatch, branch, command):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: branch)
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push origin feat/1-x",
+            "git push -u origin feat/1-x",
+            "git push origin HEAD:feat/1-x",
+            "git push origin refs/heads/feat/1-x",
+            "git push -o ci.skip origin feat/1-x",
+            "cd $REPO && git push origin feat/1-x",
+        ],
+    )
+    def test_literal_unprotected_destination_is_allowed_from_main(
+        self, guard, monkeypatch, command
+    ):
+        # Pushing feat/1-x does not write main, even with main checked out.
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git push", "git push origin", "git push origin HEAD", "git push origin $BRANCH",
+         "git push -u origin @"],
+    )
+    def test_current_branch_still_decides_without_a_literal_destination(
+        self, guard, monkeypatch, command
+    ):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "main")
+        _asks_then_denies(guard, command)
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+
+class TestRestoreStagedOnly:
+    """#205 review: unstaging everything writes only the index."""
+
+    @pytest.mark.parametrize(
+        "command", ["git restore --staged .", "git restore -S .", "git restore --staged -- ."]
+    )
+    def test_unstage_all_is_allowed(self, guard, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize(
+        "command",
+        ["git restore .", "git checkout .", "git restore --staged --worktree .",
+         "git restore -SW .", "git checkout -- ."],
+    )
+    def test_working_tree_discards_still_ask(self, guard, command):
+        _asks_then_denies(guard, command)
 
 
 class TestPullRequestsIntoProtectedBranches:

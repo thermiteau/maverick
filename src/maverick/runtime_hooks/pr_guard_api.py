@@ -85,6 +85,11 @@ class Parsed:
         return vals[-1] if vals else None
 
 
+#: The spellings pflag's ``strconv.ParseBool`` accepts.
+_TRUE_VALUES = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+_FALSE_VALUES = frozenset({"0", "f", "F", "FALSE", "false", "False"})
+
+
 def parse(args: list[str], value_flags: dict[str, str], bool_flags: dict[str, str]) -> Parsed:
     """Split *args* into positionals and flags; flags map to a canonical name."""
     out = Parsed()
@@ -110,7 +115,12 @@ def parse(args: list[str], value_flags: dict[str, str], bool_flags: dict[str, st
                     i += 1
                 out.values.setdefault(value_flags[name], []).append(value)
             elif name in bool_flags:
-                out.booleans.add(bool_flags[name])
+                # pflag: --flag=false turns a boolean off; any other value is
+                # not one the guard can trust to mean "on".
+                if not eq or value in _TRUE_VALUES:
+                    out.booleans.add(bool_flags[name])
+                elif value not in _FALSE_VALUES:
+                    out.unknown.append(name)
             else:
                 out.unknown.append(name)
             continue

@@ -68,7 +68,7 @@ import json
 import re
 import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -269,9 +269,15 @@ class _Segment:
 
     words: list[str]
     redirect_targets: list[str]
-    #: The subshells enclosing it, one id per ``(`` opened: a ``cd`` inside
-    #: ``( … )`` does not outlast the closing parenthesis.
-    scope: tuple[int, ...] = ()
+    #: The innermost subshell enclosing it (0: none), one id per ``(``
+    #: opened: a ``cd`` inside ``( … )`` does not outlast the parenthesis.
+    scope: int = 0
+    #: Each subshell's enclosing one, shared by all segments of one parse.
+    parents: dict[int, int] = field(default_factory=dict)
+    #: The control operators either side (``&&``, ``||``, ``;``, ``|``,
+    #: ``&``; a newline counts as ``;``).
+    before: str = ";"
+    after: str | None = None
 
 
 def _segments(tokens: list[str]) -> list[_Segment]:
@@ -280,20 +286,28 @@ def _segments(tokens: list[str]) -> list[_Segment]:
     words: list[str] = []
     targets: list[str] = []
     open_parens: list[int] = []
+    parents: dict[int, int] = {}
     opened = 0
-    scope: tuple[int, ...] = ()
+    scope = 0
+    before = ";"
     i = 0
+
+    def start() -> None:
+        nonlocal scope
+        if not words and not targets:
+            scope = open_parens[-1] if open_parens else 0
+
     while i < len(tokens):
         tok = tokens[i]
         if not _is_operator(tok):
-            if not words and not targets:
-                scope = tuple(open_parens)
+            start()
             words.append(tok)
             i += 1
             continue
         for ch in tok:
             if ch == "(":
                 opened += 1
+                parents[opened] = open_parens[-1] if open_parens else 0
                 open_parens.append(opened)
             elif ch == ")" and open_parens:
                 open_parens.pop()
@@ -302,8 +316,7 @@ def _segments(tokens: list[str]) -> list[_Segment]:
             i += 2  # input redirect / heredoc: skip its operand
             continue
         if ">" in op:
-            if not words and not targets:
-                scope = tuple(open_parens)
+            start()
             nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
             # N>&M and N>&- duplicate or close a descriptor: not a write.
             if not (op == ">&" and re.fullmatch(r"\d+-?|-", nxt)):
@@ -314,12 +327,18 @@ def _segments(tokens: list[str]) -> list[_Segment]:
             i += 2
             continue
         # A separator (&&, ||, ;, |, &, parentheses, newline).
+        sep = tok.replace("(", "").replace(")", "")
+        sep = ";" if "\n" in sep else sep
         if words or targets:
-            segments.append(_Segment(words, targets, scope))
+            segments.append(_Segment(words, targets, scope, parents, before))
+        if sep:
+            if segments and segments[-1].after is None:
+                segments[-1].after = sep
+            before = sep
         words, targets = [], []
         i += 1
     if words or targets:
-        segments.append(_Segment(words, targets, scope))
+        segments.append(_Segment(words, targets, scope, parents, before))
     return segments
 
 
@@ -383,8 +402,11 @@ def _option_value(args: list[str], short: str, long: str) -> list[str]:
 
 
 def _command_write_targets(words: list[str]) -> list[str]:
-    """Files a simple command writes to, judged from its argv alone."""
-    words = _strip_prefix(words)
+    """Files a simple command writes to, judged from its argv alone.
+
+    Past any keyword or wrapper (``if``, ``timeout 5``), as the git rules see it.
+    """
+    words = shell_shape.peel(_strip_prefix(words), _strip_prefix)[0]
     if not words:
         return []
     cmd, args = command_name(words[0]), words[1:]
@@ -439,13 +461,20 @@ def _command_write_targets(words: list[str]) -> list[str]:
     return []
 
 
+#: ``git checkout`` options that create a branch: the operand after the
+#: branch name is a start point, not a path.
+_CHECKOUT_BRANCH_FLAGS = ("-b", "-B", "--orphan")
+
+
 def _checkout_targets(args: list[str]) -> list[str]:
-    """The paths ``git checkout <ref> -- <path>…`` overwrites from *ref*."""
-    if "--" not in args:
+    """The paths ``git checkout <ref> [--] <path>…`` overwrites from *ref*."""
+    if "--" in args:
+        split = args.index("--")
+        has_ref = any(not a.startswith("-") for a in args[:split])
+        return args[split + 1:] if has_ref else []
+    if any(a in _CHECKOUT_BRANCH_FLAGS or a.startswith("--orphan=") for a in args):
         return []
-    split = args.index("--")
-    has_ref = any(not a.startswith("-") for a in args[:split])
-    return args[split + 1:] if has_ref else []
+    return _positionals(args, takes_value=("--conflict", "--pathspec-from-file"))[1:]
 
 
 def _restore_targets(args: list[str]) -> list[str]:
@@ -561,6 +590,12 @@ def _resolve_dir(target: str, base: Path | None) -> Path | None:
     Unknown when *target* is not a literal path (a variable, a glob), is
     relative to an unknown *base*, or does not exist.
     """
+    if target.startswith(_TOPLEVEL):
+        rest = target[len(_TOPLEVEL):]
+        root = _toplevel(base) if base is not None else None
+        if root is None or (rest and not rest.startswith("/")):
+            return None
+        target = str(root) + rest
     if _NON_LITERAL_DIR_RE.search(target) or re.match(r"~[^/]", target):
         return None
     try:
@@ -574,15 +609,30 @@ def _resolve_dir(target: str, base: Path | None) -> Path | None:
         return None  # no home directory, a NUL byte, a symlink loop: unknown
 
 
-def _changed_dir(name: str, args: list[str], here: Path | None) -> Path | None:
-    """Where ``cd``/``pushd``/``popd`` *args* leaves the shell; None if unknown.
-
-    ``cd`` alone, ``cd -``, ``popd`` and ``pushd +N`` go to a directory the
-    command line does not name.
-    """
-    if name == "popd":
+def _toplevel(cwd: Path) -> Path | None:
+    """The root of the repository holding *cwd*, or None."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
         return None
+    root = result.stdout.strip()
+    return Path(root) if result.returncode == 0 and root else None
+
+
+def _changed_dir(name: str, args: list[str], here: Path | None) -> Path | None:
+    """Where ``cd``/``pushd`` *args* leaves the shell; None if unknown.
+
+    ``cd`` alone, ``cd -`` and ``pushd +N`` go to a directory the command
+    line does not name.
+    """
     while args and args[0] in ("-L", "-P", "-e", "-@", "-n"):
+        if args[0] == "-n" and name == "pushd":
+            return here  # only the stack changes
         args = args[1:]
     if args[:1] == ["--"]:
         args = args[1:]
@@ -613,6 +663,53 @@ def _unknown_dir(action: str) -> Verdict:
     )
 
 
+#: ``git push`` options whose value is the next argument.
+_PUSH_VALUE_FLAGS = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
+_NON_LITERAL_REF_RE = re.compile(r"[$`*?\[]")
+
+
+def _push_verdict(
+    rest: list[str], cwd: Path | None, protected: tuple[str, ...], from_xargs: bool,
+) -> Verdict | None:
+    """Protected-branch rules for the refspecs of one ``git push``.
+
+    Each refspec is judged by its destination (``refs/heads/`` dropped, a
+    leading ``+`` is a force push). The current branch is read only when
+    some refspec does not name a literal destination: none given, ``HEAD``
+    or ``@``, or a variable. A push whose every destination is literal and
+    unprotected is allowed wherever it runs.
+    """
+    refspecs = _positionals(rest, takes_value=_PUSH_VALUE_FLAGS)[1:]
+    needs_branch = not refspecs
+    for refspec in refspecs:
+        if refspec.startswith("+"):
+            return Verdict(ASK, f"git push {refspec} force-pushes, which rewrites shared history")
+        if _NON_LITERAL_REF_RE.search(refspec):
+            needs_branch = True  # a variable or pattern: what it pushes is unknown
+            continue
+        src, colon, dst = refspec.partition(":")
+        if colon and not src:
+            return Verdict(ASK, f"pushing an empty ref deletes remote {dst!r}")
+        dst = dst if colon else src
+        dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+        if dst in protected:
+            return Verdict(ASK, f"push targets protected branch {dst!r}")
+        if dst in _CURRENT_BRANCH_REFS:
+            needs_branch = True
+    if not needs_branch:
+        return None
+    if from_xargs:
+        return Verdict(
+            ASK, "git push behind xargs takes its refspec from input the guard cannot see"
+        )
+    if cwd is None:
+        return _unknown_dir("git push without a literal destination")
+    branch = _current_branch(cwd)
+    if branch in protected:
+        return Verdict(ASK, f"push from protected branch {branch!r}")
+    return None
+
+
 def _check_git(
     tokens: list[str], cwd: Path | None, protected: tuple[str, ...], from_xargs: bool = False,
 ) -> Verdict | None:
@@ -638,28 +735,7 @@ def _check_git(
             return Verdict(ASK, "git push --mirror rewrites the entire remote")
         if "--delete" in rest or "-d" in rest:
             return Verdict(ASK, "deleting a remote branch is irreversible")
-        for tok in rest:
-            if ":" in tok and not tok.startswith("-"):
-                src, _, dst = tok.partition(":")
-                if not src:
-                    return Verdict(ASK, f"pushing an empty ref deletes remote {dst!r}")
-                if dst in protected:
-                    return Verdict(ASK, f"push targets protected branch {dst!r}")
-        positional = [t for t in rest if not t.startswith("-")]
-        if any(t in protected for t in positional[1:]):
-            target = next(t for t in positional[1:] if t in protected)
-            return Verdict(ASK, f"push targets protected branch {target!r}")
-        explicit = [t for t in positional[1:] if t not in _CURRENT_BRANCH_REFS]
-        if from_xargs and not explicit:
-            return Verdict(
-                ASK, "git push behind xargs takes its refspec from input the guard cannot see"
-            )
-        if cwd is None:
-            return None if explicit else _unknown_dir("git push with no explicit refspec")
-        branch = _current_branch(cwd)
-        if branch in protected:
-            return Verdict(ASK, f"push from protected branch {branch!r}")
-        return None
+        return _push_verdict(rest, cwd, protected, from_xargs)
 
     if verb == "commit":
         if cwd is None:
@@ -691,7 +767,10 @@ def _check_git(
         return None
     if verb == "clean" and any(re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", t) for t in rest):
         return Verdict(ASK, "git clean -f deletes untracked files irreversibly")
-    if verb in ("checkout", "restore") and (
+    index_only = verb == "restore" and (
+        ("--staged" in rest or "S" in flags) and not ("--worktree" in rest or "W" in flags)
+    )
+    if verb in ("checkout", "restore") and not index_only and (
         rest == ["."] or rest == ["--", "."] or joined.endswith(" .")
     ):
         return Verdict(ASK, f"git {verb} . discards all local modifications")
@@ -1145,8 +1224,17 @@ _DIR_CHANGERS = frozenset({"cd", "pushd", "popd"})
 _DIR_CHANGE_RE = re.compile(r"(^|[\s;&|(])(cd|pushd|popd)(\s|$)")
 
 
+#: ``$(git rev-parse --show-toplevel)``: exact, and what agents type to
+#: reach the repository root, so a ``cd`` to it is resolved (as
+#: :data:`_TOPLEVEL`) rather than treated as unknown.
+_TOPLEVEL_RE = re.compile(
+    r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`"
+)
+_TOPLEVEL = "\x00toplevel"
+
+
 def _parsed_segments(text: str) -> list[_Segment] | None:
-    tokens = _shell_tokens(text)
+    tokens = _shell_tokens(_TOPLEVEL_RE.sub(_TOPLEVEL, text))
     return None if tokens is None else _segments(tokens)
 
 
@@ -1196,25 +1284,70 @@ def _git_verdict(
     return None
 
 
+#: Control operators around a ``cd`` that mean it may not move the shell
+#: running the next command: it ran conditionally, in a pipeline, or in
+#: the background.
+_UNSURE_BEFORE = frozenset({"||", "|", "|&"})
+_UNSURE_AFTER = frozenset({"|", "|&", "&"})
+
+
+@dataclass
+class _ShellDirs:
+    """Where each subshell of one line is, and its ``pushd`` stack.
+
+    Keyed by the innermost subshell id, with the parse's parent map, so a
+    deeply nested line costs about one step per segment (#198 follow-up).
+    None means unknown.
+    """
+
+    parents: dict[int, int]
+    dirs: dict[int, Path | None]
+    stacks: dict[int, list[Path | None]]
+
+    def here(self, scope: int) -> Path | None:
+        chain = []
+        found = scope
+        while found not in self.dirs:
+            chain.append(found)
+            found = self.parents.get(found, 0)
+        for child in reversed(chain):
+            # A subshell starts where its parent shell is.
+            self.dirs[child] = self.dirs[found]
+            self.stacks[child] = list(self.stacks[found])
+            found = child
+        return self.dirs[scope]
+
+    def change(self, seg: _Segment, name: str, args: list[str], chdir: bool) -> None:
+        here = self.here(seg.scope)
+        stack = self.stacks[seg.scope]
+        if name == "popd":
+            moved = stack.pop() if stack else None
+        else:
+            moved = None if chdir else _changed_dir(name, args, here)
+            if name == "pushd":
+                stack.append(here)
+        if seg.before in _UNSURE_BEFORE or (seg.after or ";") in _UNSURE_AFTER:
+            moved = None
+        self.dirs[seg.scope] = moved
+
+
 def _git_segments_verdict(
     segments: list[_Segment], start: Path | None, protected: tuple[str, ...], nesting: int
 ) -> Verdict | None:
     """Judge each git command in order, following ``cd`` through the line.
 
-    A ``cd`` lasts until the end of the subshell it is in.
+    A ``cd`` lasts until the end of the subshell it is in; ``pushd`` and
+    ``popd`` keep their stack.
     """
-    dirs: dict[tuple[int, ...], Path | None] = {(): start}
+    shells = _ShellDirs(segments[0].parents if segments else {}, {0: start}, {0: []})
     for seg in segments:
-        for depth in range(1, len(seg.scope) + 1):
-            # A subshell starts where its parent shell is.
-            dirs.setdefault(seg.scope[:depth], dirs[seg.scope[:depth - 1]])
-        here = dirs[seg.scope]
+        here = shells.here(seg.scope)
         peeled, from_xargs, chdir = _peeled(seg)
         if not peeled:
             continue
         name = command_name(peeled[0])
         if name in _DIR_CHANGERS:
-            dirs[seg.scope] = None if chdir else _changed_dir(name, peeled[1:], here)
+            shells.change(seg, name, peeled[1:], chdir)
             continue
         script = _nested_script(peeled)
         if script and script != _UNKNOWN_SCRIPT and nesting < _MAX_NESTING:
@@ -1243,6 +1376,20 @@ def _coarse_git_verdict(text: str, cwd: Path | None, protected: tuple[str, ...])
     return None
 
 
+def _shaped_segments(command: str) -> list[_Segment]:
+    """The simple commands of *command* as the git rules read it.
+
+    Continuations joined and every command substitution included, so the
+    write-target rules see what the git rules see. Added to, never in place
+    of, the plain parse: a heredoc body the git rules ignore still counts here.
+    """
+    out: list[_Segment] = []
+    for text in shell_shape.walk(command, _parsed_segments):
+        if text.parsed:
+            out.extend(_expand_nested(text.parsed)[0])
+    return out
+
+
 def _shell_verdict(
     segments: list[_Segment], cwd: Path, protected: tuple[str, ...], command: str = ""
 ) -> Verdict | None:
@@ -1252,14 +1399,15 @@ def _shell_verdict(
         verdict = _coarse_shell_verdict(inner, cwd, protected)
         if verdict.decision != ALLOW:
             return verdict
-    for seg in segments:
+    writers = segments + _shaped_segments(command)
+    for seg in writers:
         targets = seg.redirect_targets + _command_write_targets(seg.words)
         if any(t.replace("\\", "/").endswith(SESSION_AUTH_REL) for t in targets):
             return Verdict(DENY, _SESSION_AUTH_DENY, always_deny=True)
         if _hands_file_to_writer(seg, SESSION_AUTH_REL):
             # An interpreter or unknown tool handed the file: assume a write.
             return Verdict(DENY, _SESSION_AUTH_DENY, always_deny=True)
-    for seg in segments:
+    for seg in writers:
         targets = seg.redirect_targets + _command_write_targets(seg.words)
         if any(_is_guard_config(t) for t in targets) or _hands_file_to_writer(
             seg, GUARD_CONFIG_REL
@@ -1271,7 +1419,7 @@ def _shell_verdict(
     verdict = _gh_verdict(command, cwd, protected, _moves_dir(segments))
     if verdict:
         return verdict
-    for seg in segments:
+    for seg in writers:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
                 return Verdict(
