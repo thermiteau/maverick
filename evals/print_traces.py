@@ -22,7 +22,19 @@ RAW_CHARS = 500
 
 _SECRETS = [
     (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
-    (re.compile(r"(?i)\b(\w*(?:KEY|TOKEN|SECRET))=[^\s\"']+"), r"\1=***"),
+    # NAME=value, NAME="value", NAME='value' and the JSON-escaped NAME=\"value\".
+    (
+        re.compile(r"(?i)\b(\w*(?:KEY|TOKEN|SECRET|PASSWORD))=(\\?[\"']?)[^\s\"'\\]+"),
+        r"\1=\2***",
+    ),
+    # "api_key": "value", "token": "value", "authorization": "value", raw or escaped.
+    (
+        re.compile(
+            r'(?i)(\\?"(?:\w*(?:key|token|secret|password)|authorization)\\?"\s*:\s*\\?")'
+            r'[^"\\]+'
+        ),
+        r"\1***",
+    ),
     (re.compile(r"(?i)(Authorization:\s*)(?:(?:Bearer|Basic|token)\s+)?[^\s\"']+"), r"\1***"),
 ]
 
@@ -110,7 +122,12 @@ def main() -> int:
                 if not trace.is_file():
                     print(f"(no trace at {trace})")
                     continue
-                for line in format_trace(trace.read_text().splitlines()):
+                try:
+                    lines = trace.read_text().splitlines()
+                except (OSError, UnicodeDecodeError) as error:
+                    print(f"(cannot read trace at {trace}: {error})")
+                    continue
+                for line in format_trace(lines):
                     print(line)
     return 0
 

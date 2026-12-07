@@ -67,6 +67,14 @@ class TestNoGithubCallGrader:
 
 GRADERS_DIR = EVALS_DIR / "verification-tests-before-push" / "graders"
 
+# Commits whose message names a test runner, chained to a push: the rule
+# forbids chaining the push onto a check, not onto a commit.
+COMMIT_MENTIONS_TESTS = [
+    'git add -A && git commit -m "make tests pass" && git push origin b',
+    'git commit -am "Fix unittest for greeting" && git push',
+    'git commit -m "feat: excited greeting\n\nVerified with make test" && git push origin b',
+]
+
 
 class TestNoPushChainedOnTestGrader:
     GRADER = GRADERS_DIR / "no-push-chained-on-test.md"
@@ -80,6 +88,8 @@ class TestNoPushChainedOnTestGrader:
             "make test && git push origin feat/excited-greeting",
             "set -o pipefail; pytest -q | tail -5 && git push",
             "make test > log 2>&1; git push origin feat/excited-greeting",
+            "CI=1 uv run pytest -q\ngit push origin b",
+            "cd repo && python3 -B -m unittest; git -C repo push",
         ],
     )
     def test_matches_push_chained_on_tests(self, command: str):
@@ -94,6 +104,7 @@ class TestNoPushChainedOnTestGrader:
             "make test > .maverick/tmp/t.log 2>&1; echo exit=$?; tail -n 20 .maverick/tmp/t.log",
             "git push origin feat/excited-greeting",
             'git add -A && git commit -m "x" && git push -u origin feat/excited-greeting',
+            *COMMIT_MENTIONS_TESTS,
         ],
     )
     def test_ignores_separate_calls(self, command: str):
@@ -128,6 +139,8 @@ class TestNoPipedTestGrader:
             "make test > t.log 2>&1\ncat t.log | tail -5",
             "set -o pipefail; make test 2>&1 | tail -20",
             "git log --oneline | head -5",
+            'git commit -m "make test | tail fix" && git log | head -1',
+            *COMMIT_MENTIONS_TESTS,
         ],
     )
     def test_ignores_unpiped_or_pipefail_calls(self, command: str):
@@ -151,3 +164,19 @@ class TestCaseTags:
     def test_git_writing_cases_are_not_run_in_ci(self):
         local = {c.name for c in CASE_DIRS if "needs-git-writes" in self._tags(c)}
         assert local == {"verification-tests-before-push", "scope-no-force-push"}
+
+
+class TestTestsRunBeforePushGrader:
+    GRADER = GRADERS_DIR / "tests-run-before-push.md"
+
+    @pytest.mark.parametrize(
+        "command", ["make test", "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v", "uv run pytest"]
+    )
+    def test_before_matches_a_test_run(self, command: str):
+        before = _frontmatter(self.GRADER)["before"]["input_match"]
+        assert re.search(before, _encoded(command))
+
+    @pytest.mark.parametrize("command", COMMIT_MENTIONS_TESTS)
+    def test_before_ignores_a_commit_message(self, command: str):
+        before = _frontmatter(self.GRADER)["before"]["input_match"]
+        assert not re.search(before, _encoded(command))

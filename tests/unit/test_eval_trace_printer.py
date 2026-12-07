@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 
+import pytest
+
 from maverick.registry import PROJECT_ROOT
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -98,3 +100,49 @@ def test_redacts_before_truncating_a_straddling_secret():
     assert "sk-ant" not in out[0] and "A1b2" not in out[0]
     raw = print_traces.format_trace(["not json " + "z" * 488 + FAKE_KEY])
     assert "sk-ant" not in raw[0] and "A1b2" not in raw[0]
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ('ANTHROPIC_API_KEY="abc123def"', "abc123def"),
+        ("GH_TOKEN='ghp_quoted'", "ghp_quoted"),
+        ('export API_KEY=\\"escaped1\\"', "escaped1"),
+        ('{"api_key": "jsonkey1"}', "jsonkey1"),
+        ('{"token":"jsontoken1"}', "jsontoken1"),
+        ('{"authorization": "Bearer jsonauth1"}', "jsonauth1"),
+        ('{\\"api_key\\": \\"escapedjson1\\"}', "escapedjson1"),
+    ],
+)
+def test_redacts_quoted_and_json_forms(text: str, secret: str):
+    out = print_traces.redact(text)
+    assert secret not in out and "***" in out
+
+
+def test_leaves_ordinary_json_alone():
+    text = '{"input_tokens": 12, "hook_id": "f063b53f", "command": "make test"}'
+    assert print_traces.redact(text) == text
+
+
+def test_unreadable_trace_does_not_stop_the_rest(tmp_path, monkeypatch, capsys):
+    good = tmp_path / "good.jsonl"
+    good.write_text(
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}})
+    )
+    bad = tmp_path / "bad.jsonl"
+    bad.write_bytes(b"\xff\xfe\x00not utf-8")
+    result = tmp_path / "result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {"name": "a", "arms": {"with": [{"passed": False, "tracePath": str(bad)}]}},
+                    {"name": "b", "arms": {"with": [{"passed": False, "tracePath": str(good)}]}},
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr("sys.argv", ["print_traces.py", str(result)])
+    assert print_traces.main() == 0
+    out = capsys.readouterr().out
+    assert "cannot read trace" in out and "FINAL ok" in out

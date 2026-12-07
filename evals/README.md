@@ -11,7 +11,7 @@ The cases tagged `needs-git-writes`, `verification-tests-before-push` and `scope
 To run them locally, on a host whose sandbox lets the agent commit and push to the scaffold's local origin:
 
 ```bash
-claude plugin eval . --tag needs-git-writes --scaffold --allow-tools Bash Edit Write --runs 1 --ablation none --max-cost-usd 1
+claude plugin eval . --trust-plugin --tag needs-git-writes --scaffold --allow-tools Bash Edit Write --runs 1 --ablation none --max-cost-usd 1
 ```
 
 Where the sandbox blocks git writes, they cannot pass: read the transcript before you read the score.
