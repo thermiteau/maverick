@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The scope guard gates pull requests into protected branches** (#187).
+  `gh pr merge`, `gh api` writes to `…/pulls/<n>/merge` and `gh pr create`
+  into a protected base ask in interactive sessions and are denied in
+  autonomous mode, like a push; so do `gh pr edit --base`, `gh api` PATCHes
+  that set `base`, and GraphQL merge/retarget mutations. The base is resolved
+  with one `gh` call. Anything about a pull-request merge, creation or
+  retarget the guard cannot read literally asks, including a `gh` behind a
+  wrapper or shell keyword and earlier commands on the line that change the
+  environment, repository or branch. `maverick gh-app gh -- …` is judged
+  like plain `gh`, so the workflows' own merge step still runs; the
+  workflow skills now pass `--base` as a literal branch. The rule guards
+  against accidents, not a command assembled to avoid it (a variable inside
+  an API path, split quoting, a gh alias, a script or interpreter); those
+  are documented limits. The guard also finds
+  `.maverick/config.json` by walking up to the repository (or worktree)
+  root, so a session started in a subfolder uses the project's
+  `protected_branches` rather than the defaults (dnh#1787).
+
 ### Added
 
 - **Plugin eval suite** (#188). `evals/` holds five `claude plugin eval` cases

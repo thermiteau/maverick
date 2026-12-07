@@ -5,7 +5,9 @@ scope-boundary hard limits:
 
 1. **Destructive git operations** — force pushes, hard resets, forced
    branch deletion, remote branch deletion, tree-wide discards, history
-   rewriting, and commits/pushes on protected branches.
+   rewriting, commits/pushes on protected branches, and pull requests
+   opened into or merged into a protected branch (``gh pr create``,
+   ``gh pr merge``, ``gh api …/pulls/<n>/merge``).
 2. **Infrastructure changes** — edits to CI/CD workflow definitions,
    Dockerfiles, IaC templates, and orchestration manifests.
 3. **Production systems** — commands or fetches matching per-project
@@ -59,6 +61,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from maverick.runtime_hooks import pr_guard
 from maverick.runtime_hooks.adapters import ToolCall
 
 # ---------------------------------------------------------------------------
@@ -143,10 +146,39 @@ _READ_ONLY_COMMANDS = frozenset(
 )
 
 
-def _load_project_guards(cwd: Path) -> dict:
-    """Read scope_guards from .maverick/config.json, tolerating anything."""
+def _project_config_path(cwd: Path) -> Path:
+    """The ``.maverick/config.json`` that governs *cwd*.
+
+    Walks up from *cwd* to the repository root — the first directory holding
+    a ``.git`` entry, which in a linked worktree is the worktree's own root
+    (its ``.git`` is a file) — and takes the nearest config on the way, so a
+    session or subagent started in a subfolder still reads the project's
+    protected branches (dnh#1787). Outside any repository only *cwd* itself
+    is consulted, so the user's ``~/.maverick/config.json`` is never taken
+    for a project's.
+    """
+    own = cwd / ".maverick" / "config.json"
     try:
-        raw = json.loads((cwd / ".maverick" / "config.json").read_text())
+        walked: list[Path] = []
+        for directory in (cwd.resolve(), *cwd.resolve().parents):
+            walked.append(directory)
+            if (directory / ".git").exists():
+                break
+        else:
+            return own  # not inside a repository
+        for directory in walked:
+            candidate = directory / ".maverick" / "config.json"
+            if candidate.is_file():
+                return candidate
+    except (OSError, RuntimeError, ValueError):
+        pass  # e.g. a symlink loop (RuntimeError before Python 3.13): cwd only
+    return own
+
+
+def _load_project_guards(cwd: Path) -> dict:
+    """Read scope_guards from the project's config, tolerating anything."""
+    try:
+        raw = json.loads(_project_config_path(cwd).read_text())
         guards = raw.get("scope_guards", {})
         return guards if isinstance(guards, dict) else {}
     except (OSError, json.JSONDecodeError, AttributeError):
@@ -563,7 +595,8 @@ def _production_hit(text: str, extra_patterns: list) -> str | None:
 
 
 def decide(call: ToolCall) -> Verdict:
-    """Evaluate one tool call. Pure apart from git branch lookups."""
+    """Evaluate one tool call. Pure apart from git lookups and one gh call
+    resolving a pull request's base."""
     cwd = call.cwd
     guards = _load_project_guards(cwd)
     protected = tuple(
@@ -633,9 +666,10 @@ def decide(call: ToolCall) -> Verdict:
             return Verdict(ASK, _GUARD_CONFIG_ASK)
         if tokens is None or segments is None or _unhandled_redirect(tokens):
             return _coarse_shell_verdict(command, cwd, protected)
-        verdict = _shell_verdict(segments, cwd, protected)
+        verdict = _shell_verdict(segments, cwd, protected, command)
         if verdict is None and expanded is not None and _is_opaque(expanded):
-            coarse = _coarse_shell_verdict(command, cwd, protected)
+            # gh was already judged per segment: don't resolve a base twice.
+            coarse = _coarse_shell_verdict(command, cwd, protected, check_gh=False)
             verdict = coarse if coarse.decision != ALLOW else None
         if verdict and len(segments) > 1 and not verdict.always_deny:
             verdict.reason = verdict.reason.rstrip(".") + (
@@ -938,8 +972,30 @@ def _expand_nested(
     return out, unparsed
 
 
+def _gh_segments(command: str) -> list[list[str]] | None:
+    """The words of each simple command (nested scripts included), or None."""
+    tokens = _shell_tokens(command)
+    if tokens is None or _unhandled_redirect(tokens):
+        return None
+    segments, unparsed = _expand_nested(_segments(tokens))
+    return None if unparsed else [seg.words for seg in segments]
+
+
+def _gh_verdict(
+    command: str, cwd: Path, protected: tuple[str, ...], moves_dir: bool = False
+) -> Verdict | None:
+    """Pull requests opened, retargeted or merged into a protected branch (#187)."""
+    try:
+        why = pr_guard.command_reason(
+            command, _gh_segments, _strip_prefix, cwd, protected, moves_dir
+        )
+    except Exception:
+        why = pr_guard.UNREADABLE  # never let this rule fail open
+    return Verdict(ASK, why) if why else None
+
+
 def _shell_verdict(
-    segments: list[_Segment], cwd: Path, protected: tuple[str, ...]
+    segments: list[_Segment], cwd: Path, protected: tuple[str, ...], command: str = ""
 ) -> Verdict | None:
     """Rule hits for a tokenized shell command, judged per simple command."""
     segments, unparsed = _expand_nested(segments)
@@ -971,6 +1027,9 @@ def _shell_verdict(
             verdict = _check_git(tokens, git_cwd or cwd, protected, known_dir=git_cwd is not None)
             if verdict:
                 return verdict
+    verdict = _gh_verdict(command, cwd, protected, moves_dir)
+    if verdict:
+        return verdict
     for seg in segments:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
@@ -987,7 +1046,7 @@ def _shell_verdict(
 
 
 def _coarse_shell_verdict(
-    command: str, cwd: Path, protected: tuple[str, ...]
+    command: str, cwd: Path, protected: tuple[str, ...], check_gh: bool = True
 ) -> Verdict:
     """Fallback for commands shlex cannot parse (unbalanced quotes).
 
@@ -1007,6 +1066,11 @@ def _coarse_shell_verdict(
             verdict = _check_git(tokens, cwd, protected)
             if verdict:
                 return verdict
+    if check_gh:
+        # Unparseable: no structured gh pass, only the raw-text backstop.
+        verdict = _gh_verdict(command, cwd, protected)
+        if verdict:
+            return verdict
     if writes:
         for candidate in re.findall(r"[\w./\\-]+", command):
             if _is_infra_path(candidate):
