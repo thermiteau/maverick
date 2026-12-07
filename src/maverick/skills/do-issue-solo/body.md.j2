@@ -61,6 +61,22 @@ you keep only what they return.
   no route: dispatch without an override, so the agent keeps its own
   pinned model or inherits yours. Look the routes up once (run it with no
   argument for the full list) and reuse them for the rest of the story.
+- **Effort override.** Look up the project's effort overrides the same
+  way, once per story:
+  ```bash
+  uv run maverick agent-effort
+  ```
+  For an agent listed there, pass its level as the dispatch's `effort`
+  parameter; otherwise pass none, and the agent runs at the `effort` in
+  its own definition (or yours). Only `model` and `effort` can be set per
+  dispatch: an agent's turn cap and whether it loads the project's
+  instructions are fixed in its definition.
+- **Turn caps.** Each agent has a cap on its turns. An agent that stops
+  at the cap returns output marked partial, usually without its result
+  block. Treat that dispatch as `status: failure`, never as done, even if
+  its last words sound finished. For a reviewer it means no verdict:
+  dispatch a fresh one, and eject if the second also stops at the cap.
+  For {{ AGENTS.AGENT_IMPLEMENTER }}, see Phase 5 step 2.
 - **Foreground only.** Every dispatch in this workflow runs in the
   foreground and you wait for its result. A story agent that ends its
   turn while a subagent runs in the background is never woken, and the
@@ -254,7 +270,7 @@ step 1, **do not stop** — continue with step 2. Its return is a
 hand-back, not a task-complete signal (#106).
 
 1. **Dispatch {{ AGENTS.AGENT_IMPLEMENTER }}** in the foreground (with
-   its `agent-model` route, if any) with:
+   its `agent-model` route and `agent-effort` override, if any) with:
    - **Mode:** `task`
    - **Worktree path** and **branch** (from Phase 4)
    - **Repo** and **issue number:** `<repo>`, `{{ ARGUMENTS }}`
@@ -280,6 +296,17 @@ hand-back, not a task-complete signal (#106).
      uv run maverick report note --issue {{ ARGUMENTS }} --phase implement \
          --text "task <n>: <status> — <one line from the result>"
      ```
+   - **Stopped at its turn cap** (output marked partial, no result
+     block): `status: failure`. It may have left work behind, so look
+     before deciding — in the worktree, `git status --short` and
+     `git log --oneline origin/<branch>..HEAD` and
+     `git log --oneline -3 origin/<branch>`. Commits it pushed stand.
+     Then either dispatch one fresh implementer in `task` mode for the
+     remainder (name what is already committed and what the uncommitted
+     files are, and narrow the task to what is left), or, if a second
+     implementer also stops at the cap, stop and surface it: the task is
+     too big for one dispatch and needs splitting. Never mark the task
+     done on a capped dispatch.
    - Anything under `unexpected:` that changes the plan or the scope:
      note it the same way, and carry follow-ups to "Follow-up Issues".
 3. **Log the commit** to the workflow report, from the result's `commit`

@@ -17,5 +17,11 @@ CONFIG = AgentConfig(
         MAV_LOCAL_VERIFICATION,
         MAV_SCOPE_BOUNDARIES,
     ],
-    claude=ClaudeAgentOptions(color="green"),
+    claude=ClaudeAgentOptions(
+        color="green",
+        # p95 110, p99 137 turns over 713 dispatches (#186): the cap bounds a
+        # runaway, not a long grouped task. At the cap the caller treats the
+        # dispatch as failed and checks the worktree for partial work.
+        max_turns=160,
+    ),
 )

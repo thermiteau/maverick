@@ -14,5 +14,11 @@ CONFIG = AgentConfig(
         DO_TECH_DOCS,
         MAV_SCOPE_BOUNDARIES,
     ],
-    claude=ClaudeAgentOptions(model="sonnet", color="blue"),
+    claude=ClaudeAgentOptions(
+        model="sonnet",
+        color="blue",
+        # Turn caps sit above the p99 of observed dispatches (#186).
+        max_turns=80,
+        effort="medium",
+    ),
 )

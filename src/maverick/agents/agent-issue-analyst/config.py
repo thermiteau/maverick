@@ -20,5 +20,9 @@ CONFIG = AgentConfig(
         MAV_CREATE_SOLUTION_DESIGN,
         MAV_SCOPE_BOUNDARIES,
     ],
-    claude=ClaudeAgentOptions(color="cyan"),
+    claude=ClaudeAgentOptions(
+        color="cyan",
+        # Turn caps sit above the p99 of observed dispatches (#186).
+        max_turns=100,
+    ),
 )

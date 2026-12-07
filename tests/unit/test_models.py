@@ -65,6 +65,8 @@ class TestAgentConfig:
         assert a.claude.max_turns is None
         assert a.claude.background is False
         assert a.claude.isolation is None
+        assert a.claude.effort is None
+        assert a.claude.omit_claude_md is False
 
     def test_full_config(self):
         a = AgentConfig(

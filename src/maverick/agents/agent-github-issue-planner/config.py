@@ -22,5 +22,10 @@ CONFIG = AgentConfig(
         color="green",
         # Mechanical decomposition of an existing design — a haiku-class task.
         model="haiku",
+        max_turns=30,
+        effort="low",
+        # The design comment and the skills listed above carry everything it
+        # needs; it never reads the project's conventions to do its job.
+        omit_claude_md=True,
     ),
 )

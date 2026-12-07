@@ -34,6 +34,16 @@ State for this workflow lives in the `maverick-task-progress` marker on
 the issue (see mav-github-issue-workflow); there is no local
 state file.
 
+**Turn caps.** Every agent this workflow dispatches has a cap on its
+turns. One that stops at the cap returns output marked partial, usually
+without its result or verdict. Treat it as `status: failure`, never as
+done: check what it left (the durable marker for the analyst and the
+planner, `git status` and `git log` in the branch for an implementing
+step), tell the user, and ask whether to dispatch a fresh agent for the
+remainder or stop. Per-project `effort` overrides come from
+`uv run maverick agent-effort <agent>`: pass a non-empty result as the
+dispatch's `effort` parameter.
+
 ## Phase 1-2: Understand the Issue and Solution Design (subagent)
 
 Run Phases 1 and 2 as a subagent to keep the main context window clean for implementation.

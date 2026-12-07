@@ -63,7 +63,18 @@ class ClaudeAgentOptions:
     permission_mode: (
         Literal["default", "acceptEdits", "dontAsk", "bypassPermissions", "plan"] | None
     ) = None
+    # Cap on agentic turns. At the cap Claude Code returns the agent's
+    # output marked partial; callers treat a missing result block as
+    # failure (do-issue-solo, "Turn caps"). Set from observed dispatches
+    # (#186), never per project: plugin frontmatter is static.
     max_turns: int | None = None
+    # Reasoning effort while the agent runs. A dispatch's own ``effort``
+    # parameter overrides it, which is how a project's ``agent_effort``
+    # map applies (``maverick agent-effort``).
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    # Start without the user/project/local CLAUDE.md files. Only for an
+    # agent whose dispatch prompt carries everything it needs.
+    omit_claude_md: bool = False
     mcp_servers: dict[str, Any] | None = None
     hooks: dict[str, Any] | None = None
     memory: Literal["user", "project", "local"] | None = None

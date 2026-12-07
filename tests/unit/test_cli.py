@@ -120,3 +120,30 @@ class TestAgentModelCommand:
         routes = {"agent-issue-analyst": "sonnet", "agent-tech-docs-writer": "haiku"}
         out = self._run(monkeypatch, capsys, ["--json"], routes)
         assert json.loads(out) == routes
+
+
+class TestAgentEffortCommand:
+    """#186: `maverick agent-effort` prints an agent's effort override."""
+
+    def _run(self, monkeypatch, capsys, argv, routes):
+        monkeypatch.setattr("maverick.agent_model_cli.read_agent_effort", lambda: routes)
+        monkeypatch.setattr("sys.argv", ["maverick", "agent-effort", *argv])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 0
+        return capsys.readouterr().out
+
+    def test_prints_override(self, monkeypatch, capsys):
+        out = self._run(
+            monkeypatch, capsys, ["agent-implementer"], {"agent-implementer": "xhigh"}
+        )
+        assert out == "xhigh\n"
+
+    def test_prints_empty_line_without_override(self, monkeypatch, capsys):
+        out = self._run(monkeypatch, capsys, ["agent-code-reviewer"], {})
+        assert out == "\n"
+
+    def test_lists_as_tab_separated_text(self, monkeypatch, capsys):
+        routes = {"agent-tech-docs-writer": "low", "agent-issue-analyst": "high"}
+        out = self._run(monkeypatch, capsys, [], routes)
+        assert out == "agent-issue-analyst\thigh\nagent-tech-docs-writer\tlow\n"
