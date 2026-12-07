@@ -175,4 +175,4 @@ orphan.
 - **Cross-reference `mav-git-workflow`** for conventional commit
   format, branch naming, and conflict resolution.
 
-<!-- maverick-plugin-version: 5.4.0 -->
+<!-- maverick-plugin-version: 5.4.1-dev -->
