@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`maverick pr auth-scan` recognises e2e test code and takes path
+  globs** (#176). Code files under `e2e/` and `__e2e__/` are test code,
+  which covers Playwright setup projects such as `__e2e__/auth.setup.ts`;
+  a `*.setup.ts` outside a test directory is still scanned. Two new
+  `scope_guards` keys, read like `auth_paths_exclude` from the PR's base
+  branch: `test_paths` (extra test globs) and `auth_paths_exclude_paths`
+  (globs excluded from the auth-path match, for files such as an HTTP
+  `Permissions-Policy` module). `**` spans directories, `*` stays within
+  one; entries that are absolute, contain `..` or would match every file
+  are ignored with a warning. Every file a glob excludes is listed as
+  `excluded by project config` with its glob, and a PR that changes the
+  config still holds for a human.
+
 ## [5.4.0] - 2026-12-07
 
 ### Changed

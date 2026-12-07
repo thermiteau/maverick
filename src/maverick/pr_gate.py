@@ -13,12 +13,17 @@ a long autonomous run can strand most of its PRs on generic words — so the
 scan narrows itself (#167):
 
 - Executable test code is never auth-sensitive: code files under
-  ``tests/``, ``test/`` or ``__tests__/``, ``*.test.<ext>`` and
+  ``tests/``, ``test/``, ``__tests__/``, ``e2e/`` or ``__e2e__/`` (which
+  covers Playwright's ``auth.setup.ts``), ``*.test.<ext>`` and
   ``*.spec.<ext>`` with a code extension, and ``*_test.go``. Data and
   config files (``.json``, ``.yml``) never count as tests.
 - A flagged file whose diff changes only comments or blank lines is cleared.
 - ``scope_guards.auth_paths_exclude`` removes tokens a project uses in a
   non-auth sense (``roles``, ``credentials``, ``session``).
+- ``scope_guards.test_paths`` (extra test globs) and
+  ``scope_guards.auth_paths_exclude_paths`` (globs excluded from the match)
+  carve out single paths (#176). Each exclusion is reported by glob, apart
+  from the built-in clearances, and can never clear a gated file.
 - ``scope_guards.auth_scan: "advisory"`` reports auth-path hits without
   gating, but only when the independent security reviewer returned PASS on
   the same diff (``--security-verdict PASS``). CI workflow definitions stay
@@ -72,13 +77,106 @@ GATED_FILES = frozenset({".maverick/config.json"})
 
 #: Filename patterns for test files, which cannot change runtime auth.
 _CODE_EXT = r"(js|jsx|ts|tsx|mjs|cjs|py|rb|go|java|kt|cs|php|rs|swift)"
+#: Directories whose code files are test code (#176 added the e2e forms).
+#: Playwright setup projects (``auth.setup.ts``, ``db.teardown.ts``) count
+#: as tests through this rule alone: under one of these directories every
+#: code file does, and outside one a ``*.setup.<ext>`` file is runtime
+#: code like any other and is scanned.
+_TEST_DIRS = r"(__tests__|tests?|e2e|__e2e__)"
 #: Executable test code only — data and config (``.json``, ``.yml``) never
 #: count, even under a test directory, since runtime code can load them.
 _TEST_FILE_RE = re.compile(
-    rf"(^|/)(__tests__|tests?)/(.+/)?[^/]+\.{_CODE_EXT}$"
+    rf"(^|/){_TEST_DIRS}/(.+/)?[^/]+\.{_CODE_EXT}$"
     rf"|\.(test|spec)\.{_CODE_EXT}$"
     r"|_test\.go$"
 )
+
+#: Per-project glob keys (#176). Each entry is a repository-relative glob.
+TEST_PATHS_KEY = "test_paths"
+AUTH_EXCLUDE_PATHS_KEY = "auth_paths_exclude_paths"
+#: Longest glob accepted, and most entries read, per key.
+MAX_GLOB_LENGTH = 200
+MAX_GLOBS = 100
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _glob_problem(pattern: str) -> str | None:
+    """Why *pattern* is refused, or ``None`` when it is usable."""
+    if not pattern:
+        return "empty"
+    if len(pattern) > MAX_GLOB_LENGTH:
+        return f"longer than {MAX_GLOB_LENGTH} characters"
+    if pattern.startswith(("/", "~")) or _DRIVE_RE.match(pattern):
+        return "absolute path"
+    if "\\" in pattern:
+        return "backslash; use / between directories"
+    segments = [s for s in pattern.split("/") if s]
+    if ".." in segments:
+        return "'..' segment"
+    if not segments or all(set(s) == {"*"} for s in segments):
+        return "matches every file"
+    return None
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a repository-relative glob, matched against the whole path.
+
+    ``*`` and ``?`` stay within one directory; a ``**`` segment spans zero
+    or more directories (``a/**/b`` matches ``a/b`` and ``a/x/y/b``), and a
+    trailing ``**`` or trailing ``/`` matches everything below. Every other
+    character, ``[`` included, is literal. Matching is case-sensitive.
+    """
+    if pattern.endswith("/"):
+        pattern += "**"
+    segments = [s for s in pattern.split("/") if s]
+    out: list[str] = []
+    for i, seg in enumerate(segments):
+        last = i == len(segments) - 1
+        if seg == "**":
+            out.append(".+" if last else "(?:[^/]+/)*")
+            continue
+        body = "".join(
+            "[^/]*" if ch == "*" else "[^/]" if ch == "?" else re.escape(ch) for ch in seg
+        )
+        out.append(body if last else body + "/")
+    return re.compile("".join(out))
+
+
+def project_globs(
+    guards: dict, key: str
+) -> tuple[list[tuple[str, re.Pattern[str]]], list[str]]:
+    """Usable globs under ``scope_guards.<key>``, plus a warning per refusal.
+
+    A refused entry is dropped on its own, so a typo narrows nothing rather
+    than switching the scan off.
+    """
+    values = guards.get(key, [])
+    if values in (None, []):
+        return [], []
+    if not isinstance(values, list):
+        return [], [f"scope_guards.{key} is not a list; ignored"]
+    globs: list[tuple[str, re.Pattern[str]]] = []
+    warnings: list[str] = []
+    if len(values) > MAX_GLOBS:
+        warnings.append(
+            f"scope_guards.{key} has {len(values)} entries; only the first {MAX_GLOBS} are read"
+        )
+    for value in values[:MAX_GLOBS]:
+        if not isinstance(value, str):
+            warnings.append(f"scope_guards.{key}: ignored {value!r} (not a string)")
+            continue
+        pattern = _normalize(value)
+        # "./" names the repository root, so it would match every file.
+        problem = "matches every file" if value.strip() and not pattern else _glob_problem(pattern)
+        if problem:
+            warnings.append(f"scope_guards.{key}: ignored {value[:80]!r} ({problem})")
+            continue
+        globs.append((pattern, _glob_regex(pattern)))
+    return globs, warnings
+
+
+def _first_match(path: str, globs: list[tuple[str, re.Pattern[str]]]) -> str | None:
+    return next((pattern for pattern, regex in globs if regex.fullmatch(path)), None)
 
 #: Whole-line comment forms by file extension, for the comment-only check.
 #: Each regex must match the *entire* stripped line, so a line with code
@@ -143,6 +241,9 @@ def _normalize(path: str) -> str:
     # Strip ./ prefixes without eating dotfile names (lstrip strips a
     # character set, which would turn ".github/..." into "github/...").
     return re.sub(r"^(\./)+", "", path.strip())
+
+
+normalize_path = _normalize
 
 
 def is_test_path(path: str) -> bool:
@@ -243,8 +344,14 @@ class ScanResult:
     auth_hits: list[str] = field(default_factory=list)
     #: CI workflow definitions and guard config — a hard gate in every mode.
     ci_hits: list[str] = field(default_factory=list)
-    #: Paths a token matched but the scan cleared, with the reason.
+    #: Paths a token matched but the scan's built-in rules cleared, with the reason.
     cleared: dict[str, str] = field(default_factory=dict)
+    #: Paths a token matched but a project glob excluded, mapped to
+    #: ``scope_guards.<key>: <glob>`` — reported apart from ``cleared``
+    #: so every project carve-out of the gate is visible.
+    excluded: dict[str, str] = field(default_factory=dict)
+    #: Refused config entries, one line each.
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def hits(self) -> list[str]:
@@ -265,11 +372,14 @@ def scan(
     tokens = (AUTH_SENSITIVE_TOKENS | _token_list(guards, "auth_paths")) - _token_list(
         guards, "auth_paths_exclude"
     )
-    result = ScanResult()
+    test_globs, test_warnings = project_globs(guards, TEST_PATHS_KEY)
+    exclude_globs, exclude_warnings = project_globs(guards, AUTH_EXCLUDE_PATHS_KEY)
+    result = ScanResult(warnings=test_warnings + exclude_warnings)
     for path in paths:
         normalized = _normalize(path)
         if not normalized:
             continue
+        # Before any carve-out: no project glob can clear these.
         if normalized.startswith(GATED_PREFIXES) or normalized in GATED_FILES:
             result.ci_hits.append(path)
             continue
@@ -280,6 +390,10 @@ def scan(
             result.cleared[path] = "test file"
         elif diff is not None and comment_only(normalized, diff.get(normalized)):
             result.cleared[path] = "comment or whitespace changes only"
+        elif glob := _first_match(normalized, test_globs):
+            result.excluded[path] = f"scope_guards.{TEST_PATHS_KEY}: {glob}"
+        elif glob := _first_match(normalized, exclude_globs):
+            result.excluded[path] = f"scope_guards.{AUTH_EXCLUDE_PATHS_KEY}: {glob}"
         else:
             result.auth_hits.append(path)
     return result

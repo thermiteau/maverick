@@ -253,3 +253,198 @@ class TestAuthScanCli:
         config = {"scope_guards": {"auth_scan": "advisory"}}
         files = [".github/workflows/ci.yml"]
         assert self._run(monkeypatch, tmp_path, files, config, "PASS") == 3
+
+
+class TestBuiltInTestRecognition:
+    """#176: e2e directories and Playwright setup projects are test code."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "saas/app/__e2e__/auth.setup.ts",
+            "saas/app/__e2e__/session.teardown.ts",
+            "e2e/login.ts",
+            "web/e2e/flows/permissions-page.tsx",
+            "tests/auth.setup.ts",
+        ],
+    )
+    def test_e2e_and_setup_files_cleared(self, path):
+        result = pr_gate.scan([path])
+        assert result.hits == []
+        assert result.cleared == {path: "test file"}
+        assert result.excluded == {}
+
+    @pytest.mark.parametrize(
+        "path",
+        ["src/auth.setup.ts", "src/login/db.teardown.ts", "e2e-helpers/auth.ts", "e2e/auth.json"],
+    )
+    def test_setup_file_outside_test_directory_still_scanned(self, path):
+        assert pr_gate.scan([path]).auth_hits == [path]
+
+
+class TestProjectGlobs:
+    """#176: scope_guards.test_paths and auth_paths_exclude_paths."""
+
+    def test_test_paths_match_is_excluded_and_reported(self):
+        guards = {"test_paths": ["playwright/**"]}
+        result = pr_gate.scan(["playwright/fixtures/auth.ts", "src/auth.ts"], guards=guards)
+        assert result.auth_hits == ["src/auth.ts"]
+        assert result.excluded == {
+            "playwright/fixtures/auth.ts": "scope_guards.test_paths: playwright/**"
+        }
+        assert result.cleared == {}
+
+    def test_test_paths_no_match_still_gated(self):
+        guards = {"test_paths": ["playwright/*.ts"]}
+        # `*` stays within one directory.
+        result = pr_gate.scan(["playwright/fixtures/auth.ts"], guards=guards)
+        assert result.auth_hits == ["playwright/fixtures/auth.ts"]
+        assert result.excluded == {}
+
+    def test_exclude_paths_match(self):
+        guards = {"auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"]}
+        paths = ["iac/src/lib/permissions-policy.ts", "src/permissions/check.ts"]
+        result = pr_gate.scan(paths, guards=guards)
+        assert result.auth_hits == ["src/permissions/check.ts"]
+        assert result.excluded == {
+            "iac/src/lib/permissions-policy.ts": (
+                "scope_guards.auth_paths_exclude_paths: iac/src/lib/permissions-policy.ts"
+            )
+        }
+
+    def test_exclude_paths_no_match(self):
+        guards = {"auth_paths_exclude_paths": ["iac/**/permissions-policy.ts"]}
+        result = pr_gate.scan(["app/src/permissions-policy.ts"], guards=guards)
+        assert result.auth_hits == ["app/src/permissions-policy.ts"]
+
+    def test_built_in_clearance_reported_before_project_glob(self):
+        guards = {"test_paths": ["**/__e2e__/**"]}
+        result = pr_gate.scan(["saas/app/__e2e__/auth.setup.ts"], guards=guards)
+        assert result.cleared == {"saas/app/__e2e__/auth.setup.ts": "test file"}
+        assert result.excluded == {}
+
+    @pytest.mark.parametrize("key", ["test_paths", "auth_paths_exclude_paths"])
+    def test_globs_never_clear_gated_files(self, key):
+        guards = {key: [".github/**", ".maverick/**"]}
+        paths = [".github/workflows/ci.yml", ".maverick/config.json"]
+        result = pr_gate.scan(paths, guards=guards)
+        assert result.ci_hits == paths
+        assert result.excluded == {}
+
+    @pytest.mark.parametrize(
+        "pattern, path, expected",
+        [
+            ("a/**/b.ts", "a/b.ts", True),
+            ("a/**/b.ts", "a/x/y/b.ts", True),
+            ("**/auth.ts", "auth.ts", True),
+            ("**/auth.ts", "deep/er/auth.ts", True),
+            ("iac/", "iac/src/lib/permissions-policy.ts", True),
+            ("iac/**", "iac/permissions.ts", True),
+            ("iac/**", "iac", False),
+            ("src/*.ts", "src/sub/auth.ts", False),
+            ("src/?uth.ts", "src/auth.ts", True),
+            ("src/[ab].ts", "src/a.ts", False),
+            ("src/[ab].ts", "src/[ab].ts", True),
+            ("Src/auth.ts", "src/auth.ts", False),
+            ("./src/auth.ts", "src/auth.ts", True),
+            ("src/auth.ts", "lib/src/auth.ts", False),
+        ],
+    )
+    def test_glob_semantics(self, pattern, path, expected):
+        globs, warnings = pr_gate.project_globs({"test_paths": [pattern]}, "test_paths")
+        assert warnings == []
+        assert bool(globs[0][1].fullmatch(path)) is expected
+
+    @pytest.mark.parametrize(
+        "pattern, reason",
+        [
+            ("*", "matches every file"),
+            ("**", "matches every file"),
+            ("**/*", "matches every file"),
+            ("*/**", "matches every file"),
+            ("./", "matches every file"),
+            ("/etc/auth/**", "absolute path"),
+            ("~/auth.ts", "absolute path"),
+            ("C:/src/auth.ts", "absolute path"),
+            ("src/../auth.ts", "'..' segment"),
+            ("..", "'..' segment"),
+            ("src\\auth.ts", "backslash"),
+            ("", "empty"),
+            ("a" * 201, "longer than 200"),
+        ],
+    )
+    @pytest.mark.parametrize("key", ["test_paths", "auth_paths_exclude_paths"])
+    def test_rejected_patterns_warn_and_keep_scanning(self, key, pattern, reason):
+        result = pr_gate.scan(["src/auth.ts"], guards={key: [pattern, "docs/**"]})
+        assert result.auth_hits == ["src/auth.ts"]
+        assert len(result.warnings) == 1
+        assert key in result.warnings[0] and reason in result.warnings[0]
+
+    def test_non_list_and_non_string_entries_warn(self):
+        result = pr_gate.scan(
+            ["src/auth.ts"], guards={"test_paths": "src/**", "auth_paths_exclude_paths": [7]}
+        )
+        assert result.auth_hits == ["src/auth.ts"]
+        assert result.warnings == [
+            "scope_guards.test_paths is not a list; ignored",
+            "scope_guards.auth_paths_exclude_paths: ignored 7 (not a string)",
+        ]
+
+    def test_entry_count_capped(self):
+        values = [f"x{i}/**" for i in range(pr_gate.MAX_GLOBS)] + ["src/**"]
+        result = pr_gate.scan(["src/auth.ts"], guards={"test_paths": values})
+        assert result.auth_hits == ["src/auth.ts"]
+        assert "only the first" in result.warnings[0]
+
+    def test_read_from_local_config_when_no_guards_given(self, tmp_path: Path):
+        (tmp_path / ".maverick").mkdir()
+        (tmp_path / ".maverick" / "config.json").write_text(
+            json.dumps({"scope_guards": {"auth_paths_exclude_paths": ["iac/**"]}})
+        )
+        assert pr_gate.scan_paths(["iac/permissions-policy.ts"], project_dir=tmp_path) == []
+
+
+class TestAuthScanCliProjectGlobs:
+    def _run(self, monkeypatch, tmp_path, files, base, local=None):
+        """*base* is the base branch's scope_guards; *local* the working tree's config."""
+        from maverick import coord_cli
+
+        monkeypatch.chdir(tmp_path)
+        if local is not None:
+            (tmp_path / ".maverick").mkdir()
+            (tmp_path / ".maverick" / "config.json").write_text(json.dumps(local))
+        monkeypatch.setattr(pr_gate, "pr_base_guards", lambda repo, pr: base)
+        monkeypatch.setattr(pr_gate, "pr_changed_files", lambda repo, pr: files)
+        monkeypatch.setattr(pr_gate, "pr_diff", lambda repo, pr: {})
+        args = argparse.Namespace(repo="o/r", pr="1", security_verdict=None)
+        return coord_cli._pr_auth_scan(args)
+
+    def test_exclusion_listed_by_glob(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"]}
+        files = ["iac/src/lib/permissions-policy.ts", "saas/app/__e2e__/auth.setup.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base) == 0
+        out = capsys.readouterr().out
+        assert (
+            "excluded by project config (scope_guards.auth_paths_exclude_paths: "
+            "iac/src/lib/permissions-policy.ts): iac/src/lib/permissions-policy.ts"
+        ) in out
+        assert "cleared (test file): saas/app/__e2e__/auth.setup.ts" in out
+
+    def test_rejected_glob_warned_and_still_gates(self, monkeypatch, tmp_path, capsys):
+        base = {"test_paths": ["**"]}
+        assert self._run(monkeypatch, tmp_path, ["src/auth.ts"], base) == 3
+        assert "config warning (base branch): scope_guards.test_paths" in capsys.readouterr().out
+
+    def test_working_tree_globs_ignored(self, monkeypatch, tmp_path):
+        local = {"scope_guards": {"test_paths": ["src/**"]}}
+        assert self._run(monkeypatch, tmp_path, ["src/auth.ts"], {}, local=local) == 3
+
+    def test_pr_adding_its_own_exclusion_still_held(self, monkeypatch, tmp_path, capsys):
+        """The PR's own config edit is not used, and the edit itself gates."""
+        local = {"scope_guards": {"auth_paths_exclude_paths": ["src/auth.ts"]}}
+        files = [".maverick/config.json", "src/auth.ts"]
+        assert self._run(monkeypatch, tmp_path, files, {}, local=local) == 3
+        out = capsys.readouterr().out
+        assert "  src/auth.ts" in out and "  .maverick/config.json" in out
+        assert "this PR changes the guard config" in out
+        assert "excluded by project config" not in out
