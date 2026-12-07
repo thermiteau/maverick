@@ -54,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `agent_models` and `scope_guards`. Config healing likewise keeps
   top-level blocks outside its schema.
 
+### Changed
+
+- **`do-epic`'s coordinator merge goes through the GitHub App with the
+  configured method by default** (#185): it used to be a plain
+  `gh pr merge` under the session's login with no method flag, and is
+  now `maverick gh-app gh -- pr merge --squash`, as in `do-issue-solo`
+  (`git_workflow.merge_as: user` restores the session's login).
+
 ## [5.3.1] - 2026-11-13
 
 ### Changed

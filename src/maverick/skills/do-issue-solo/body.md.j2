@@ -119,8 +119,8 @@ you keep only what they return.
      task's commit subject ends `(#<issue>, task <n>)`; list them with
      `git log --format='%H %s' origin/<story-base>..HEAD`. For each task
      whose commit is there (push it first, as Phase 6 step 3 pushes, if
-     it is only local), run Phase 5 steps 3 and 4 (log the commit, check
-     the task off). Then re-dispatch only the tasks left, **one task per
+     it is only local), run Phase 5 steps 3 to 5 (log the commit, check
+     the task off, check the heartbeat). Then re-dispatch only the tasks left, **one task per
      dispatch**, never as the same group again: each of those is that
      task's one re-dispatch. For a
      capped {{ AGENTS.AGENT_GITHUB_ISSUE_PLANNER }} or
@@ -609,10 +609,9 @@ its impact set.
      per `{{ SKILLS.MAV_LOCAL_VERIFICATION }}`. Set: if any commit landed
      since the gate last passed, run it again as Phase 5 does; otherwise
      it is already done.
-   - Then push any unpushed commits as Phase 6 step 3 does.
 2. Stacked-PR retarget check per `{{ SKILLS.MAV_STACKED_PRS }}` if the branch
    stacks on a sibling. Retarget before opening the PR if the sibling is now
-   merged.
+   merged. Then push any unpushed commits as Phase 6 step 3 does.
 3. Resolve the PR target from config:
    ```bash
    PR_TARGET=$(uv run maverick git-workflow pr-target)
@@ -944,9 +943,10 @@ the auto-merge path as written.
    uv run maverick gh-app gh -- pr merge <pr-url> --disable-auto || true
    uv run maverick gh-app gh -- pr ready <pr-url>
    ```
-   Under `git_workflow.merge_as: user`, auto-merge was enabled under the
-   session's own login, so disable it the same way:
-   `gh pr merge <pr-url> --disable-auto || true`.
+   Disable auto-merge with the command for the identity that enabled it
+   (`git_workflow.merge_as`): the App command above under `app`; under
+   `user`, `gh pr merge <pr-url> --disable-auto || true` **instead of**
+   the App's disable line (the `pr ready` line stays as written).
 3. Request human review on the PR:
    ```bash
    gh pr edit <pr-url> --add-reviewer <human-handle>
