@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`maverick pr auth-scan` recognises e2e test code and takes path
+  globs** (#176). Code files under `__e2e__/` are test code, and so are
+  those under `e2e/` when no directory above it is named `src`, `lib`,
+  `app`, `pkg`, `internal` or `source` (so `src/crypto/e2e/session.ts`
+  is still scanned). This covers Playwright setup projects such as
+  `__e2e__/auth.setup.ts`; a `*.setup.ts` outside a test directory is still
+  scanned. Two new `scope_guards` keys, read like `auth_paths_exclude` from
+  the PR's base branch: `test_paths` (extra test globs) and
+  `auth_paths_exclude_paths` (globs excluded from the auth-path match, for
+  files such as an HTTP `Permissions-Policy` module). `**` spans
+  directories, `*` stays within one; matching is segment-wise, without
+  regular expressions. Refused with a warning: non-strings, empty entries,
+  entries over 200 characters, absolute paths, backslashes, `..` segments,
+  and globs whose every segment is `**` or only `*`/`?` (`**/*`, `**/?*`).
+  Accepted but warned on every scan, with the number of files excluded:
+  globs with no literal directory (`**/*.ts`, `*.*`), anchored only on one
+  top-level directory (`src/**`), or with wildcards at both ends
+  (`**/src/**`), and any glob that excluded more than 25 files. An `e2e/`
+  outside those source directories (`packages/crypto/e2e/`) is still
+  cleared, and no key can force it back into the scan yet. Every file a glob excludes is listed as
+  `excluded by project config` with its glob, and a PR that changes the
+  config still holds for a human.
+
 ## [5.4.0] - 2026-12-07
 
 ### Changed

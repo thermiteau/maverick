@@ -12,13 +12,20 @@ False positives are cheap by design: a hit ejects the PR to ``needs-human``
 a long autonomous run can strand most of its PRs on generic words — so the
 scan narrows itself (#167):
 
-- Executable test code is never auth-sensitive: code files under
-  ``tests/``, ``test/`` or ``__tests__/``, ``*.test.<ext>`` and
-  ``*.spec.<ext>`` with a code extension, and ``*_test.go``. Data and
-  config files (``.json``, ``.yml``) never count as tests.
+- Executable test code is never auth-sensitive. That means code files
+  under ``tests/``, ``test/``, ``__tests__/`` or ``__e2e__/`` (which
+  covers Playwright's ``auth.setup.ts``); code files under an ``e2e/``
+  with no ``src``, ``lib``, ``app``, ``pkg``, ``internal`` or ``source``
+  directory above it; ``*.test.<ext>`` and ``*.spec.<ext>`` with a code
+  extension; and ``*_test.go``. Data and config files (``.json``,
+  ``.yml``) never count as tests.
 - A flagged file whose diff changes only comments or blank lines is cleared.
 - ``scope_guards.auth_paths_exclude`` removes tokens a project uses in a
   non-auth sense (``roles``, ``credentials``, ``session``).
+- ``scope_guards.test_paths`` (extra test globs) and
+  ``scope_guards.auth_paths_exclude_paths`` (globs excluded from the match)
+  carve out single paths (#176). Each exclusion is reported by glob, apart
+  from the built-in clearances, and can never clear a gated file.
 - ``scope_guards.auth_scan: "advisory"`` reports auth-path hits without
   gating, but only when the independent security reviewer returned PASS on
   the same diff (``--security-verdict PASS``). CI workflow definitions stay
@@ -32,6 +39,8 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from maverick.path_globs import WIDE_EXCLUSION_COUNT, first_match, project_globs
 
 #: Path segments / filename tokens that mark a file as auth-sensitive.
 #: Matched against whole path segments and ``[-_.]``-split filename tokens,
@@ -74,11 +83,30 @@ GATED_FILES = frozenset({".maverick/config.json"})
 _CODE_EXT = r"(js|jsx|ts|tsx|mjs|cjs|py|rb|go|java|kt|cs|php|rs|swift)"
 #: Executable test code only — data and config (``.json``, ``.yml``) never
 #: count, even under a test directory, since runtime code can load them.
+#: Playwright setup projects (``auth.setup.ts``) count only through the
+#: directory rules: outside a test directory they are scanned like any code.
 _TEST_FILE_RE = re.compile(
-    rf"(^|/)(__tests__|tests?)/(.+/)?[^/]+\.{_CODE_EXT}$"
+    rf"(^|/)(__tests__|tests?|__e2e__)/(.+/)?[^/]+\.{_CODE_EXT}$"
     rf"|\.(test|spec)\.{_CODE_EXT}$"
     r"|_test\.go$"
 )
+_CODE_FILE_RE = re.compile(rf"\.{_CODE_EXT}$")
+#: A plain ``e2e/`` is test code only outside a source tree: "e2e" also
+#: names end-to-end encryption, as in ``src/crypto/e2e/session.ts`` (#176).
+_SOURCE_DIRS = frozenset({"src", "lib", "app", "pkg", "internal", "source"})
+
+
+def _under_test_e2e_dir(path: str) -> bool:
+    dirs = path.split("/")[:-1]
+    for k, seg in enumerate(dirs):
+        if seg == "e2e":
+            return not _SOURCE_DIRS.intersection(dirs[:k])
+    return False
+
+
+#: Per-project glob keys (#176); see :mod:`maverick.path_globs`.
+TEST_PATHS_KEY = "test_paths"
+AUTH_EXCLUDE_PATHS_KEY = "auth_paths_exclude_paths"
 
 #: Whole-line comment forms by file extension, for the comment-only check.
 #: Each regex must match the *entire* stripped line, so a line with code
@@ -139,14 +167,18 @@ def _path_tokens(path: str) -> set[str]:
     return tokens
 
 
-def _normalize(path: str) -> str:
+def normalize_path(path: str) -> str:
     # Strip ./ prefixes without eating dotfile names (lstrip strips a
     # character set, which would turn ".github/..." into "github/...").
     return re.sub(r"^(\./)+", "", path.strip())
 
 
+
 def is_test_path(path: str) -> bool:
-    return bool(_TEST_FILE_RE.search(_normalize(path)))
+    path = normalize_path(path)
+    if _TEST_FILE_RE.search(path):
+        return True
+    return bool(_CODE_FILE_RE.search(path)) and _under_test_e2e_dir(path)
 
 
 #: Comment text that changes how *neighbouring* lines parse, so a change
@@ -243,8 +275,14 @@ class ScanResult:
     auth_hits: list[str] = field(default_factory=list)
     #: CI workflow definitions and guard config — a hard gate in every mode.
     ci_hits: list[str] = field(default_factory=list)
-    #: Paths a token matched but the scan cleared, with the reason.
+    #: Paths a token matched but the scan's built-in rules cleared, with the reason.
     cleared: dict[str, str] = field(default_factory=dict)
+    #: Paths a token matched but a project glob excluded, mapped to
+    #: ``scope_guards.<key>: <glob>`` — reported apart from ``cleared``
+    #: so every project carve-out of the gate is visible.
+    excluded: dict[str, str] = field(default_factory=dict)
+    #: Refused config entries, one line each.
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def hits(self) -> list[str]:
@@ -265,11 +303,15 @@ def scan(
     tokens = (AUTH_SENSITIVE_TOKENS | _token_list(guards, "auth_paths")) - _token_list(
         guards, "auth_paths_exclude"
     )
-    result = ScanResult()
+    test_globs, test_warnings = project_globs(guards, TEST_PATHS_KEY)
+    exclude_globs, exclude_warnings = project_globs(guards, AUTH_EXCLUDE_PATHS_KEY)
+    result = ScanResult(warnings=test_warnings + exclude_warnings)
+    excluded_by: dict[tuple[str, str], int] = {}
     for path in paths:
-        normalized = _normalize(path)
+        normalized = normalize_path(path)
         if not normalized:
             continue
+        # Before any carve-out: no project glob can clear these.
         if normalized.startswith(GATED_PREFIXES) or normalized in GATED_FILES:
             result.ci_hits.append(path)
             continue
@@ -281,7 +323,23 @@ def scan(
         elif diff is not None and comment_only(normalized, diff.get(normalized)):
             result.cleared[path] = "comment or whitespace changes only"
         else:
-            result.auth_hits.append(path)
+            for key, globs in ((TEST_PATHS_KEY, test_globs), (AUTH_EXCLUDE_PATHS_KEY, exclude_globs)):
+                glob = first_match(normalized, globs)
+                if glob:
+                    result.excluded[path] = f"scope_guards.{key}: {glob.pattern}"
+                    excluded_by[(key, glob.pattern)] = excluded_by.get((key, glob.pattern), 0) + 1
+                    break
+            else:
+                result.auth_hits.append(path)
+    # Wide globs are accepted, so they are reported on every run, not once.
+    for key, globs in ((TEST_PATHS_KEY, test_globs), (AUTH_EXCLUDE_PATHS_KEY, exclude_globs)):
+        for glob in globs:
+            count = excluded_by.get((key, glob.pattern), 0)
+            if glob.wide or count > WIDE_EXCLUSION_COUNT:
+                result.warnings.append(
+                    f"wide glob scope_guards.{key}: {glob.pattern} "
+                    f"(excluded {count} file(s) in this PR)"
+                )
     return result
 
 
