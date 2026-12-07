@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scope_guards.auth_paths_always` forces a path into the auth scan**
+  (#207). A list of globs, with the same syntax and validation as
+  `test_paths` and read from the PR's base branch like the other keys: a
+  changed file matching one is always held by `maverick pr auth-scan` as
+  auth code, over the built-in test-code and comment-only clearances,
+  `test_paths`, `auth_paths_exclude` and `auth_paths_exclude_paths`, and
+  whether or not its path has an auth token. It closes the `e2e/` gap
+  (`packages/crypto/e2e/session.ts`) the docs used to answer with "rename
+  the directory". Held files are listed as `held by project config
+  (scope_guards.auth_paths_always: <glob>)`. A match-everything glob is
+  accepted here (it only makes the scan stricter) and noted once.
+  `maverick pr auth-scan --json` prints the result (gated, advisory, held,
+  cleared, excluded, warnings) as JSON with the same exit codes.
 - **`maverick coord authorize` takes a list of issues** (#170).
   `maverick coord authorize <repo> --issues 791,808,814 infra` (comma-separated
   and/or repeated; `--label` and `--milestone` select open issues) verifies each
