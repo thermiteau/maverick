@@ -42,7 +42,7 @@ the phase's own rule. A capped dispatch is `status: failure`. It is never
 done, and it never yields a verdict or a finding, so a capped security
 review is not BLOCKING and sends nothing back to implementation. Check
 what it left (the task-progress marker for the analyst and the planner,
-`git status` and `git log` for an implementing step), tell the user, and
+`git status` and `git log` for the docs writer), tell the user, and
 ask whether to dispatch one fresh agent for the remainder or stop. If
 the fresh one is also capped, apply the phase's missing-result rule.
 

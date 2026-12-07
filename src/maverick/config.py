@@ -15,6 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict
 
+from maverick.models import AGENT_EFFORT_LEVELS
+
 # Project-level config directory, per CLAUDE.md
 PROJECT_CONFIG_DIR = Path(".maverick")
 USER_CONFIG_DIR = Path.home() / ".maverick"
@@ -925,9 +927,6 @@ def read_agent_models(path: Path | None = None) -> dict[str, str]:
         "agent_models", lambda v: bool(_AGENT_MODEL_RE.match(v)), "a model name", path
     )
 
-
-#: Levels the Agent tool's per-dispatch ``effort`` parameter accepts.
-AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 def read_agent_effort(path: Path | None = None) -> dict[str, str]:

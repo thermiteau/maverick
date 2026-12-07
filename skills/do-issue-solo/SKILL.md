@@ -98,7 +98,12 @@ you keep only what they return.
      Tell the fresh agent what is already committed and which files are
      uncommitted, and narrow its job to what is left. This one
      re-dispatch replaces any retry the phase itself would make. It does
-     not add to it, and it does not count as a security fix round.
+     not add to it, and it does not count as a security fix round. For a
+     capped agent-github-issue-planner or
+     agent-issue-analyst, first read the task-progress
+     marker and the issue's existing design comment, task comment and
+     sub-issues, and re-dispatch only for what is missing (name what
+     exists), so nothing is created twice.
   3. The re-dispatch never gets a cap retry of its own. If it is also
      capped, or also returns no result, the phase's rule for a missing
      result applies: the code reviewer is FAIL and ejects (Phase 9); the

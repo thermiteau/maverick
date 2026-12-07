@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Agents carry turn caps, effort and a no-CLAUDE.md planner** (#186).
   Every dispatched agent sets `maxTurns` from observed dispatches (above
-  the p99 of about 2,250 on one project; the implementer at 160). The
+  the p99 of turns over about 2,250 dispatches on one project; the implementer at 160). The
   planner sets `effort: low` and `omitClaudeMd: true`, the docs writer
   `effort: medium`. `do-issue-solo`, `do-issue-guided` and `do-epic`
   treat an agent that stops at its cap as `status: failure`; for the
