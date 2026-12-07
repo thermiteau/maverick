@@ -52,6 +52,17 @@ def checkout_root(path: Path) -> Path | None:
 
 
 def branch_issue(branch: str) -> int | None:
-    """The issue number *branch* names in its last path component, if any."""
-    m = BRANCH_ISSUE_RE.match(branch.rsplit("/", 1)[-1])
+    """The issue number *branch* names in its last path component, if any.
+
+    A component made only of numbers joined by ``-`` or ``.`` (``2026-12``,
+    ``2026-12-07``) is a date or version, not an issue; a lone number
+    (``fix/123``) is an issue.
+    """
+    last = branch.rsplit("/", 1)[-1]
+    if _DATE_LIKE_RE.fullmatch(last.removeprefix("issue-")):
+        return None
+    m = BRANCH_ISSUE_RE.match(last)
     return int(m.group(1)) if m else None
+
+
+_DATE_LIKE_RE = re.compile(r"[0-9]+(?:[-.][0-9]+)+")

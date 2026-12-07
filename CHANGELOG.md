@@ -65,7 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field is checked on the field it has. The look-ups are local `git`
   calls, made once per checkout per hook run and only when an
   infrastructure rule hits and a grant exists. In a fork, whose `origin`
-  is not the repository the grant names, the grant is ignored. The
+  is not the repository the grant names, the grant is ignored. A branch
+  whose last component is only numbers joined by `-` or `.`
+  (`release/2026-12`, `hotfix/2026-12-07`) no longer reads as an issue, for
+  the guard and for the batch form's worktree selection alike. The
   branch-to-issue rule and remote-URL parsing the batch form uses now live
   in `maverick.repo_identity`, shared with the guard.
 - **The scope guard enforces an agent's `writable_paths`** (#206). A Write,
@@ -82,10 +85,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompts, and Kiro has no agent type in its hook input.
 - **`watch 'git push origin main'` reaches the git and `gh` rules.** `watch`
   hands its words to `sh -c`, so without `-x`/`--exec` they are now joined
-  and read as a nested script, as `bash -c` is. After a `watch` option the
+  and read as a nested script, as `bash -c` is. One option parse finds where
+  the command starts (`watch -tn 5 git push` asks). After an option the
   guard does not know (`-q 3`, `-s dir`, `-d=…`), which may take a value,
-  every start is tried, so a guarded git or `gh` command asks wherever it
-  begins. `watch -n 5 git status` and `watch 'git status'` stay allowed.
+  the whole text after `watch` is checked, and a git or `gh` verb the rules
+  judge anywhere in it asks. `watch -n 5 git status` and `watch 'git status'` stay allowed.
 - **An environment assignment anywhere before a reader is not a plain
   read.** The exemption that lets `cat`, `less` and the like name the
   session-auth or guard-config file checked only the first word for an

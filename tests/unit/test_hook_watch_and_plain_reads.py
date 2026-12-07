@@ -52,12 +52,33 @@ class TestWatchQuotedScript:
     def test_exec_runs_argv_not_a_script(self, flag):
         # With -x the quoted word is a program name, not a script.
         words = ["watch", *flag.split(), "git push origin main"]
-        assert guard._watch_scripts(words) == []
+        assert guard._watch_scripts(words) == ["'git push origin main'"]
         assert guard.decide(_bash(f"watch {flag} 'git status'")).decision == guard.ALLOW
         asks_then_denies(guard, f"watch {flag} git push --force")
 
     def test_not_watch(self):
         assert guard._watch_scripts(["timeout", "5", "git", "status"]) == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "watch -tn 5 git push --force",
+            "watch -xn 5 git push --force",
+            "watch -tn 5 'git push origin main'",
+            "watch " + "-q 1 " * 20 + "git push --force",
+            "watch " + "-Z " * 25 + "'git reset --hard'",
+        ],
+    )
+    def test_one_option_parse_finds_the_command(self, command):
+        asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ["watch -n 5 git status", "watch -q 3 git status", "watch -n 5 make push", "watch ls",
+         "watch -tn 5 git status", "watch " + "-q 1 " * 20 + "git status"],
+    )
+    def test_one_option_parse_allows_harmless(self, command):
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
     @pytest.mark.parametrize(
         "command",

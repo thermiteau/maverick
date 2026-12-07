@@ -75,7 +75,13 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from maverick.runtime_hooks import agent_writes, pr_guard, session_grant, shell_shape
+from maverick.runtime_hooks import (
+    agent_writes,
+    pr_guard,
+    session_grant,
+    shell_shape,
+    watch_shape,
+)
 from maverick.runtime_hooks.adapters import ToolCall
 from maverick.runtime_hooks.shell_shape import command_name
 
@@ -1272,62 +1278,22 @@ def _expand_nested(
     return out, unparsed
 
 
-#: ``watch`` options that take no value (short letters, and long forms).
-_WATCH_SHORT_RE = re.compile(r"-[bcCdegptwrxhv]+")
-_WATCH_LONG = frozenset(
-    {"--beep", "--color", "--no-color", "--differences", "--errexit", "--chgexit",
-     "--precise", "--no-title", "--no-wrap", "--no-rerun", "--exec", "--help", "--version"}
-)
-#: ``-n 5``, ``-n5``, ``-tn5``, ``--interval=5``.
-_WATCH_INTERVAL_RE = re.compile(r"-[bcCdegptwrxhv]*n[0-9.]+|--interval=[0-9.]+")
-#: How many start positions an unreadable ``watch`` line is tried from.
-_WATCH_MAX_STARTS = 16
-
-
-def _watch_options(words: list[str]) -> tuple[bool, bool]:
-    """Whether every option before ``watch``'s command is known, and whether
-    one is ``-x``/``--exec``. *words* follow the ``watch`` word."""
-    exec_flag = False
-    i = 0
-    while i < len(words) and words[i].startswith("-") and words[i] != "-":
-        word = words[i]
-        if word == "--":
-            break
-        if word in ("-n", "--interval") or re.fullmatch(r"-[bcCdegptwrxhv]*n", word):
-            exec_flag = exec_flag or "x" in word[1:-1]
-            i += 2
-            continue
-        if word in _WATCH_LONG:
-            exec_flag = exec_flag or word == "--exec"
-        elif _WATCH_SHORT_RE.fullmatch(word) or _WATCH_INTERVAL_RE.fullmatch(word):
-            exec_flag = exec_flag or (not word.startswith("--") and "x" in word)
-        else:
-            return False, exec_flag
-        i += 1
-    return True, exec_flag
+def _watched(words: list[str]) -> watch_shape.Watched | None:
+    """What the last ``watch`` wrapping *words* runs, or None without one."""
+    peeled, _, via_watch = _unwrapped(words)
+    if not via_watch:
+        return None
+    prefix = words[: len(words) - len(peeled)]
+    last = max(i for i, w in enumerate(prefix) if command_name(w) == "watch")
+    return watch_shape.parse(words[last + 1:])
 
 
 def _watch_scripts(words: list[str]) -> list[str]:
-    """The scripts ``watch`` may run, read again as a shell reads them.
-
-    Without ``-x``/``--exec``, ``watch`` hands its words to ``sh -c``, so
-    ``watch 'git push origin main'`` runs one quoted word as a script: the
-    words are joined and read again. With ``-x`` they run as argv, which the
-    plain parse already judges. An option the guard does not know (``-q 3``,
-    ``-s dir``, ``-d=x``) may take a value, so where the command starts is
-    unknown: every start after ``watch`` is tried, so a guarded git or gh
-    command is judged wherever it starts (fail closed).
-    """
-    peeled, _, via_watch = _unwrapped(words)
-    if not via_watch:
-        return []
-    prefix = words[: len(words) - len(peeled)]
-    last = max(i for i, w in enumerate(prefix) if command_name(w) == "watch")
-    known, exec_flag = _watch_options(words[last + 1:])
-    if known:
-        return [] if exec_flag or not peeled else [" ".join(peeled)]
-    starts = range(last + 1, min(len(words), last + 1 + _WATCH_MAX_STARTS))
-    return [" ".join(words[i:]) for i in starts]
+    """The script ``watch`` runs, read again as a shell reads it (``watch
+    'git push origin main'``); none when it cannot be read."""
+    watched = _watched(words)
+    text = watch_shape.script(watched) if watched else None
+    return [text] if text else []
 
 
 def _gh_segments(command: str) -> list[list[str]] | None:
@@ -1492,8 +1458,12 @@ def _git_segments_verdict(
         if name in _DIR_CHANGERS:
             shells.change(seg, name, peeled[1:], chdir)
             continue
-        for watched in _watch_scripts(seg.words) if nesting < _MAX_NESTING else ():
-            verdict = _git_verdict(watched, None if chdir else here, protected, nesting + 1)
+        watched = _watched(seg.words)
+        unread = watch_shape.unread_reason(watched) if watched else None
+        if unread:
+            return Verdict(ASK, unread)
+        for text in _watch_scripts(seg.words) if nesting < _MAX_NESTING else ():
+            verdict = _git_verdict(text, None if chdir else here, protected, nesting + 1)
             if verdict:
                 return verdict
         script = _nested_script(peeled)

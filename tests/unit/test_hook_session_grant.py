@@ -150,7 +150,7 @@ class TestTargetCheckout:
         assert resolved.decision == scope_guard.DENY
         assert "checkout of me/r" in resolved.reason
 
-    @pytest.mark.parametrize("branch", ["main", "develop", "fix/typo", "feat/v2-123-x"])
+    @pytest.mark.parametrize("branch", ["main", "develop", "fix/typo", "feat/v2-123-x", "release/2026-12"])
     def test_branch_naming_no_issue_matches_on_repo(self, story_checkout, branch):
         root = story_checkout(repo="o/r", branch=branch)
         _write_grant(root, AUTH)
