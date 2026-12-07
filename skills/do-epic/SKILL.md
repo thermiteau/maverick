@@ -392,4 +392,4 @@ state.
 - **Never auto-close an epic with ejected stories.** Those belong to the
   human.
 
-<!-- maverick-plugin-version: 5.4.1-dev -->
+<!-- maverick-plugin-version: 5.5.0 -->
