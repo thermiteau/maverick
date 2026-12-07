@@ -218,10 +218,10 @@ This is the core loop and is identical for epic-driven and standalone work:
 
 1. **Re-verify the claim.** A late `blocked-by` propagation from a sibling ejection or an expired lease aborts the story before any push.
 2. **Branch.** From `story_base` (the repo's default branch unless overridden) for an independent story; from a sibling branch when the story depends on a sibling whose PR is open but not yet merged (stacked PR pattern).
-3. **Implement task by task.** Each task goes to a fresh `agent-implementer` subagent, dispatched in the foreground: it runs `do-code`, verifies locally (lint, typecheck, tests), makes a conventional commit referencing the issue, **pushes immediately**, and returns a short structured result (status, commit, files, verification, anything unexpected). The story agent then logs the commit and checks the task off durably (`maverick tasks check`). Pushing per task is a durability checkpoint — if the machine dies between tasks, the work survives. Fixes take the same route: a BLOCKING security finding, a failed CI check or a red final verification goes to an implementer in `fix` mode with only the finding or the failing lines.
+3. **Implement task by task.** Each task (or, under `implementer.grouping: grouped`, each run of consecutive tasks in one area; see [Project workflow settings](#project-workflow-settings)) goes to a fresh `agent-implementer` subagent, dispatched in the foreground: it runs `do-code`, verifies locally (lint, typecheck, tests), makes a conventional commit referencing the issue, **pushes immediately**, and returns a short structured result (status, commit, files, verification, anything unexpected). The story agent then logs the commit and checks the task off durably (`maverick tasks check`). Pushing per task is a durability checkpoint — if the machine dies between tasks, the work survives. Fixes take the same route: a BLOCKING security finding, a failed CI check or a red final verification goes to an implementer in `fix` mode with only the finding or the failing lines.
 
    The story agent's context is re-read on every call it makes, so it is kept for coordination. Measured on one project, story agents averaged about 230k tokens of context per call over 400–800 calls per story, and that context re-read was about two-thirds of all usage. Code, test output and fix iterations now stay in the implementer's short-lived context. Command output is written to a log under `.maverick/tmp/` and read back as the summary and the failures, never the whole log. Dispatch intervals for the workflow report are recorded automatically by the plugin's lifecycle hooks; the implementer closes the `do-code` interval it opened.
-4. **Wrap up.** After the last task: full verification, then two mandatory pre-push reviews (always run, no skip path):
+4. **Wrap up.** After the last task: the project's `pre_pr_commands`, if any, and full verification (the project's `gate_command`, if set), then two mandatory pre-push reviews (always run, no skip path):
    - **Documentation review** builds the diff and a candidate-doc shortlist in one deterministic step (`maverick docs shortlist`), then dispatches `agent-tech-docs-writer` in `update` mode — updating stale docs and creating new ones for new components. The shortlist combines words from the diff, `docs/` paths the issue cites, and the repo's own `docs.shortlist_commands` (for example a route → help-topic map), and is written to a per-worktree directory so parallel stories never collide. Docs that belong to someone else (`docs.owners`, e.g. product specs or accepted ADRs) are never edited by the writer: drift in them goes to the owner's agent, or to a labelled follow-up issue. "No changes required" is a valid outcome but is recorded explicitly, with an evidence note in the workflow report.
    - **Security review** dispatches `agent-security-reviewer`, a read-only agent with a fresh context, so the author never reviews their own work. It applies the project's security checklist from `docs/maverick/skills/`, runs `maverick checks run`, and reviews the changed code AND the code that could be impacted by it (callers, importers, dependents — bounded to one or two hops). Returns PASS / FINDINGS / BLOCKING. **BLOCKING halts the workflow** and routes the user back to implementation. After two BLOCKING rounds on the same file or mechanism, the agent stops point-patching: it switches that mechanism to a fail-closed design or ejects to a human. FINDINGS are folded into the PR description so the human reviewer and `agent-code-reviewer` see them; PASS is recorded as `Security review: no concerns.`
    - Then: stacked-PR retarget guard if applicable, final push, and a **bounded** CI wait (`maverick pr wait --checks --timeout 30m` — distinct exit codes for green, failed, and timed-out checks; no unbounded polling). The PR opens as a **draft**: GitHub refuses to merge a draft, so nobody can merge it while the agent is still gating it.
@@ -273,11 +273,59 @@ Levels are `low`, `medium`, `high`, `xhigh` and `max`. Before each dispatch the 
 
 **`maxTurns` and `omitClaudeMd` cannot be overridden per project.** A plugin's agent frontmatter is fixed when the plugin is built, and the Agent tool takes only `model` and `effort` per dispatch. A copy of an agent under another name in a project's `.claude/agents/` would not help, because the workflows dispatch Maverick's agents by their fixed names. A project that needs different values has to change the default in Maverick, for every project.
 
+### Project workflow settings
+
+How a story pushes, verifies, groups its implementers, merges and cleans up is configuration, not prose a project has to write over the skill (#185). Each choice is a key in `.maverick/config.json` (or `~/.maverick/config.json`, which the repo file overrides key by key). The default is the workflow as it was before the keys existed, so a project that sets none of them sees no change.
+
+| Key | Default | Values | What it changes |
+| --- | --- | --- | --- |
+| `git_workflow.merge_method` | `squash` | `squash`, `merge`, `rebase` | The `gh pr merge --<method>` flag in Phase 10. |
+| `git_workflow.auto_merge` | `true` | bool | `true`: enable auto-merge (`--auto`). `false`: merge directly once Phase 10 has confirmed the checks, for a repository with auto-merge switched off. |
+| `git_workflow.app_approval` | `true` | bool | Whether the Maverick GitHub App approves the PR before the merge. |
+| `git_workflow.merge_as` | `app` | `app`, `user` | Who merges: the Maverick GitHub App (`maverick gh-app gh -- pr merge`) or the session's own `gh` login (`gh pr merge`). Disabling auto-merge on eject uses the same identity. |
+| `verification.per_task` | `hooks` | `hooks`, `targeted` | `hooks`: the implementer verifies per `mav-local-verification` and pushes through the full pre-push hooks. `targeted`: it runs only the checks for what the task touched, then pushes with `push_flags`; the full gate runs once, before the PR. |
+| `verification.push_flags` | `[]` | list of `git push` flags | Flags for every push under `targeted`, e.g. `["--no-verify"]`. Only these are accepted: `--no-verify`, `-q`, `--quiet`, `-v`, `--verbose`, `--atomic`, `--follow-tags`, `--push-option=<value>` and `-o <value>` (a value of letters, digits, `_`, `.`, `-` and `=`). A single flag outside this list makes the whole `push_flags` list fall back to `[]`, with a warning. Ignored (with a warning) under `hooks`. |
+| `verification.gate_command` | unset | shell string | The project's full verification, run after the last task and again before the PR if commits landed since it passed. Unset: "the full verification suite" per `mav-local-verification`. |
+| `verification.gate_check_command` | unset | shell string | Run after the push and before `maverick pr ready` in Phase 10 (and by a coordinator before it merges a story PR). It must pass. |
+| `verification.pre_pr_commands` | `[]` | list of shell strings | Project steps after the last task, before the gate, and again before the PR if commits landed since they ran: each one's findings go to a `fix`-mode implementer, or get a one-line reason in the PR body. |
+| `implementer.grouping` | `per_task` | `per_task`, `grouped` | `grouped`: one implementer takes consecutive tasks in the same area, commits each with a subject ending `(#<issue>, task <n>)` and returns one result block per task attempted; one `fix` dispatch takes a security round's findings together. If a grouped implementer hits its turn cap, the story agent recovers the finished tasks from `git log` and re-dispatches the rest one task at a time. |
+| `implementer.max_tasks` | `3` | 1–10 | The most tasks one grouped implementer takes. Read only under `grouped`. |
+| `worktree.on_eject` | `keep` | `keep`, `destroy` | On eject, keep the worktree for the human, or destroy it (without force) once everything is committed and pushed. |
+
+For example, a repository with auto-merge off, merge commits, no required approval and a single gate script:
+
+```json
+{
+  "git_workflow": {
+    "merge_method": "merge",
+    "auto_merge": false,
+    "app_approval": false,
+    "merge_as": "user"
+  },
+  "verification": {
+    "per_task": "targeted",
+    "push_flags": ["--no-verify"],
+    "gate_command": "node scripts/story-gate.mjs",
+    "gate_check_command": "node scripts/story-gate.mjs --check"
+  },
+  "implementer": { "grouping": "grouped", "max_tasks": 3 },
+  "worktree": { "on_eject": "destroy" }
+}
+```
+
+`uv run maverick workflow-settings` prints every effective value, with `*` marking those that differ from the default; `--json` prints the same as nested JSON, and a dotted key (`maverick workflow-settings git_workflow.merge_method`) prints one value. `maverick preflight` lists them for `do-issue-solo`, `do-issue-guided` and `do-epic`, so a story's output shows what it ran under, and `do-issue-solo` records the changed ones as a report note. An invalid value is ignored with a warning and the default used; an unknown key in `verification`, `implementer` or `worktree` is reported. `maverick init` never writes these keys and keeps them when it re-runs.
+
+Every `agent-implementer` dispatch, in `task` or `fix` mode, passes the grouping and verification values. An implementer dispatched without them reads them itself with `maverick workflow-settings` rather than assuming the defaults.
+
+`do-issue-guided` reads only the `verification` keys: it implements inline and leaves the merge to a person. The commit trailer is not a setting: where a project asks for `Co-Authored-By`, the agents name the model they are running as, from their own system prompt.
+
+**Trust.** `gate_command`, `gate_check_command` and `pre_pr_commands` are shell commands that an agent runs with your privileges. That is the same trust as the repository's own `Makefile` and scripts, which the agents already run: the commands come from the project config, which is reviewed and merged like any other change. Maverick's scope guard refuses agent edits to that file (it asks a human to approve one, and refuses outright in an autonomous run), so a story cannot plant or weaken a command for itself. **A reviewer of a pull request that changes these keys should read them as code**, as they would a change to a build script. Maverick itself never executes them; the story agent runs each as an ordinary Bash call, where the scope guard and the runtime's permission rules see it like any other command.
+
 ### Code review — binary gate
 
 `agent-code-reviewer` — read-only, pinned to a strong model — runs in two stages against the open PR: **spec compliance** (does this implement what the issue actually asked for?) then **code quality** (correctness, test coverage of changed behaviour, scope discipline, maintainability). Security is explicitly *not* part of this gate — it is handled by the pre-push `do-cybersecurity-review` (Phase 7) and findings are already in the PR body by the time the agent reviews. The verdict is a machine-parsed marker line — `MAVERICK_VERDICT: PASS` or `MAVERICK_VERDICT: FAIL`, nothing in between — and a missing or ambiguous marker is treated as FAIL: the gate fails safe.
 
-- **PASS** → the **auth-path gate** runs first: `maverick pr auth-scan` blocks the merge if the PR touches authentication surfaces or CI workflow definitions, ejecting to human review regardless of the verdict. On a clean scan, `maverick pr ready --expect-head <sha>` marks the PR ready, but only if its pushed head is the reviewed commit and every check on it passed. Then the Maverick GitHub App posts `gh pr review --approve` (via `maverick gh-app gh -- pr review`) and the PR auto-merges (`gh pr merge --auto --squash`), with a bounded `pr wait` for the merge to land. The claim is released.
+- **PASS** → the **auth-path gate** runs first: `maverick pr auth-scan` blocks the merge if the PR touches authentication surfaces or CI workflow definitions, ejecting to human review regardless of the verdict. On a clean scan, `maverick pr ready --expect-head <sha>` marks the PR ready, but only if its pushed head is the reviewed commit and every check on it passed. Then, by default, the Maverick GitHub App posts `gh pr review --approve` (via `maverick gh-app gh -- pr review`) and the PR auto-merges (`gh pr merge --auto --squash`), with a bounded `pr wait` for the merge to land. A project can skip the approval, merge directly instead of through auto-merge, choose the merge method, merge as the session's own login instead of the App, and run its own gate check before `pr ready` ([Project workflow settings](#project-workflow-settings)). The claim is released.
 - **FAIL** → the PR is ejected: a `needs-human` label is applied to the issue and PR, the review is posted as a comment, auto-merge is turned off and the PR is marked ready (it now waits on a person), and the claim is released. The agent does **not** attempt to fix and retry.
 
 **Draft means the agent's turn; ready means a person's (or the merge's).** Any push after the PR is marked ready — a fix, a conflict resolution, a base merge, a regenerated migration — first puts it back to draft and turns auto-merge off (`maverick pr ready --undo`), then goes back through CI and review. After marking ready, the agent waits for checks once more before approving, since a project's CI may skip drafts (it must then trigger on `ready_for_review`). Under `do-epic`, the coordinator never marks a story PR ready on the story's behalf.

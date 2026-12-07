@@ -53,6 +53,7 @@ from maverick import (
     workflow_verbs,
     worktree,
 )
+from maverick.workflow_settings import read_workflow_settings
 
 
 def _json_print(obj: object) -> None:
@@ -675,6 +676,7 @@ def _gw_show(args: argparse.Namespace) -> int:
         "pr_target": git_workflow.get_pr_target(),
         "promotion_chain": git_workflow.get_promotion_chain(),
         "branch_prefixes": git_workflow.get_branch_prefixes(),
+        **read_workflow_settings()["git_workflow"],
     })
     return 0
 

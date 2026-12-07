@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Plugin eval suite** (#188). `evals/` holds five `claude plugin eval` cases
+  for `mav-scope-boundaries` (no force push without consent, no unauthorised
+  CI edit), `mav-local-verification` (tests before push, no `--no-verify`) and
+  the code and security reviewers' verdict-line contracts. Each case scaffolds
+  a local git repository and uses deterministic graders only; none calls
+  GitHub. A `Plugin evals` workflow runs it on a change to the built plugin
+  with `--runs 1`, a cost ceiling and `--json`, and archives the result; it
+  needs the `ANTHROPIC_API_KEY` secret and skips without it.
 - **Agents carry turn caps, effort and a no-CLAUDE.md planner** (#186).
   Every dispatched agent sets `maxTurns` from observed dispatches (above
   the p99 of turns over about 2,250 dispatches on one project; the implementer at 160). The
@@ -39,6 +47,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflows pass it as the dispatch's `effort`. `maxTurns` and
   `omitClaudeMd` have no per-dispatch parameter and cannot be overridden
   per project.
+- **Workflow settings in the project config** (#185). The merge method,
+  auto-merge, App approval, merge identity (the App or the session's own
+  login), per-task verification and push flags, the
+  gate and gate-check commands, project steps before the PR, implementer
+  grouping and the worktree on eject are keys (`git_workflow.*`,
+  `verification.*`, `implementer.*`, `worktree.on_eject`) that
+  `do-issue-solo`, `do-issue-guided`, `do-epic` and `agent-implementer`
+  read, so a project no longer overrides the skills in prose. Every
+  default is the previous behaviour. `maverick workflow-settings` prints
+  the effective values (`--json`, or one dotted key), `maverick
+  preflight` lists them for the workflow skills with non-defaults
+  marked, and an invalid value falls back to its default with a
+  warning; push flags are an allowlist. A grouped implementer returns
+  one result block per task, and every implementer dispatch, `task` or
+  `fix`, carries the grouping and verification values.
+
+### Fixed
+
+- **Re-running `maverick init` keeps the project's other settings.** It
+  used to rewrite the project config with only `modules`,
+  `integration` and `git_workflow`, dropping blocks such as
+  `agent_models` and `scope_guards`. Config healing likewise keeps
+  top-level blocks outside its schema.
+
+### Changed
+
+- **`do-epic`'s coordinator merge goes through the GitHub App with the
+  configured method by default** (#185): it used to be a plain
+  `gh pr merge` under the session's login with no method flag, and is
+  now `maverick gh-app gh -- pr merge --squash`, as in `do-issue-solo`
+  (`git_workflow.merge_as: user` restores the session's login).
 
 ## [5.3.1] - 2026-11-13
 

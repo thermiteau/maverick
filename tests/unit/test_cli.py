@@ -147,3 +147,55 @@ class TestAgentEffortCommand:
         routes = {"agent-tech-docs-writer": "low", "agent-issue-analyst": "high"}
         out = self._run(monkeypatch, capsys, [], routes)
         assert out == "agent-issue-analyst\thigh\nagent-tech-docs-writer\tlow\n"
+
+
+class TestWorkflowSettingsCommand:
+    """#185: `maverick workflow-settings` prints the effective workflow settings."""
+
+    def _run(self, monkeypatch, capsys, argv, settings=None, code=0):
+        from maverick.workflow_settings import default_settings
+
+        effective = settings or default_settings()
+        monkeypatch.setattr(
+            "maverick.workflow_settings_cli.read_workflow_settings", lambda: effective
+        )
+        monkeypatch.setattr("sys.argv", ["maverick", "workflow-settings", *argv])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == code
+        return capsys.readouterr()
+
+    def test_lists_every_setting(self, monkeypatch, capsys):
+        from maverick.workflow_settings import setting_keys
+
+        out = self._run(monkeypatch, capsys, []).out
+        assert [line.split()[0] for line in out.splitlines()] == setting_keys()
+        assert "*" not in out
+
+    def test_json_is_the_nested_settings(self, monkeypatch, capsys):
+        import json
+
+        from maverick.workflow_settings import WORKFLOW_SETTING_DEFAULTS
+
+        out = self._run(monkeypatch, capsys, ["--json"]).out
+        assert json.loads(out) == WORKFLOW_SETTING_DEFAULTS
+
+    def test_single_key(self, monkeypatch, capsys):
+        out = self._run(monkeypatch, capsys, ["git_workflow.merge_method"]).out
+        assert out == "squash\n"
+
+    def test_single_bool_and_list_and_unset(self, monkeypatch, capsys):
+        from maverick.workflow_settings import default_settings
+
+        settings = default_settings()
+        settings["verification"]["push_flags"] = ["--no-verify"]
+        assert self._run(monkeypatch, capsys, ["git_workflow.auto_merge"], settings).out == "true\n"
+        assert (
+            self._run(monkeypatch, capsys, ["verification.push_flags"], settings).out
+            == '["--no-verify"]\n'
+        )
+        assert self._run(monkeypatch, capsys, ["verification.gate_command"], settings).out == "\n"
+
+    def test_unknown_key_exits_2(self, monkeypatch, capsys):
+        err = self._run(monkeypatch, capsys, ["git_workflow.story_base"], code=2).err
+        assert "unknown workflow setting" in err
