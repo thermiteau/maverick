@@ -24,6 +24,11 @@ This applies to every push, including a one-line "commit and push" request.
 - Never chain the push onto a verification command with `&&`, `;` or `||`.
   The push is its own command, run only after the verification command has
   exited 0.
+- A check the project does not have (no lint target, no project checks
+  configured, a tool that is not installed) is skipped, not failed: say so
+  and go on. When the request includes the push and every check the
+  project has exited 0, push; do not stop to ask.
+- Stage files by name, so the log stays out of the commit.
 
 Right — two commands, the push only after `exit=0`:
 
