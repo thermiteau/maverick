@@ -220,6 +220,7 @@ class _Call:
     """One ``gh api`` write being judged."""
 
     raw: str
+    method: str
     head: Parsed
     parsed: Parsed
     ctx: Any
@@ -273,7 +274,7 @@ def api_reason(
         positions = [2]
     else:
         return None
-    call = _Call(raw, head, parsed, ctx, protected, lit, lookup)
+    call = _Call(raw, method, head, parsed, ctx, protected, lit, lookup)
     candidates = [p for p in positions if p < len(parts)]
     if not candidates:
         return None if all(lit(p) for p in parts) else UNREADABLE
@@ -319,7 +320,11 @@ def _pulls(rest: list[str], prefix: list[str] | None, call: _Call) -> str | None
         base, unreadable = _field_value(call.parsed, ("base", "base[]"), call.lit)
         if unreadable or (base is None and not rest):
             return UNREADABLE
-        return None if base is None else base_reason("gh api …/pulls base=", base, call.protected)
+        if base is not None:
+            return base_reason("gh api …/pulls base=", base, call.protected)
+        # No base: a PATCH only edits the pull request. Any other write to a
+        # non-literal pulls/<x> could be …/merge in disguise.
+        return None if call.method == "PATCH" or call.lit(rest[0]) else UNREADABLE
     if not all(call.lit(p) for p in rest[1:]):
         return UNREADABLE
     if rest[1:] != ["merge"]:

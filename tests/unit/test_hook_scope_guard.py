@@ -659,34 +659,52 @@ class TestPullRequestEarlierCommands:
         assert calls == []
 
 
+#: gh behind a shell keyword, a wrapper or inside a command substitution:
+#: peeled or extracted, then judged like a plain gh call.
+_WRAPPED_MERGES = [
+    "timeout 5 gh pr merge 1",
+    "nice gh pr merge 1",
+    "exec gh pr merge 1",
+    "stdbuf -oL gh pr merge 1",
+    "watch gh pr merge 1",
+    "! gh pr merge 1",
+    "{ gh pr merge 1; }",
+    "if true; then gh pr merge 1; fi",
+    "if gh pr merge 1; then echo ok; fi",
+    'echo "$(gh pr merge 1)"',
+    "echo `gh pr merge 1`",
+    "x=`gh pr merge 1`",
+    'gh pr comment 2 --body "$(gh pr merge 1)"',
+    "bash -c 'timeout 5 gh pr merge 1'",
+]
+
+
 class TestPullRequestBackstop:
+    @pytest.mark.parametrize("command", _WRAPPED_MERGES)
+    def test_wrapped_merge_into_protected_base_asks(self, guard, gh_base, command):
+        calls = gh_base("main")
+        _asks_then_denies(guard, command)
+        assert len(calls) == 1, command
+
+    @pytest.mark.parametrize("command", _WRAPPED_MERGES)
+    def test_wrapped_merge_into_unprotected_base_is_one_lookup(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert len(calls) == 1, command
+
     @pytest.mark.parametrize(
         "command",
         [
-            "timeout 5 gh pr merge 1",
-            "nice gh pr merge 1",
-            "echo 1 | xargs gh pr merge",
-            "exec gh pr merge 1",
-            "stdbuf -oL gh pr merge 1",
-            "watch gh pr merge 1",
-            "! gh pr merge 1",
-            "{ gh pr merge 1; }",
-            "if true; then gh pr merge 1; fi",
-            "if gh pr merge 1; then echo ok; fi",
+            "echo 1 | xargs gh pr merge",  # xargs supplies the selector
             "for p in 1 2; do gh pr merge $p; done",
-            'echo "$(gh pr merge 1)"',
-            "echo `gh pr merge 1`",
-            "x=`gh pr merge 1`",
             "timeout 5 gh pr create --base main",
             "timeout 5 gh pr create -B main",
-            "timeout 5 gh repo set-default o/r",
             "xargs gh api graphql -f query=mergePullRequest",
-            'gh pr comment 1 --body "$(gh pr merge 2)"',
-            "bash -c 'timeout 5 gh pr merge 1'",
             "gh pr merge 1 'unbalanced",
+            "sometool gh pr merge 1",  # an unknown wrapper: not judged, asks
         ],
     )
-    def test_unjudged_gh_with_merge_like_word_asks(self, guard, gh_base, command):
+    def test_unjudgeable_or_protected_asks(self, guard, gh_base, command):
         gh_base("develop")
         _asks_then_denies(guard, command)
 
@@ -964,6 +982,112 @@ class TestRoundFive:
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
 
 
+class TestRoundSix:
+    """Sixth review: judged extraction instead of word patterns, bash-style
+    continuations and heredocs, wrapper words on unparseable lines."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "N=$(gh pr list --base develop --head feat/x --json number -q '.[0].number')",
+            "for n in $(gh pr list --base develop --json number -q '.[].number'); do gh pr view $n; done",
+            "timeout 60 gh pr list --base develop",
+            "if gh pr list --base develop | grep -q x; then echo found; fi",
+            'echo "$(gh pr list --base develop -q .[].number --json number)"',
+            "echo `gh pr list -B develop`",
+        ],
+    )
+    def test_routine_reads_do_not_ask(self, guard, gh_base, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        ["$(gh pr merge 5)", "timeout 5 gh pr merge 5", "if gh pr checks 5; then gh pr merge 5; fi"],
+    )
+    def test_judged_forms_follow_the_base(self, guard, gh_base, command):
+        calls = gh_base("main")
+        _asks_then_denies(guard, command)
+        calls.clear()
+        gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert len(calls) == 1, command
+
+    def test_nesting_beyond_the_depth_limit_asks(self, guard, gh_base):
+        gh_base("develop")
+        _asks_then_denies(guard, 'echo "$(echo "$(echo "$(echo "$(gh pr merge 5)")")")"')
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "# merge the story \\\ngh pr merge 5 --squash",
+            "echo a\\\\\ngh pr merge 5",
+            "echo 'a\\\ngh' pr merge 5\ngh pr merge 5",
+        ],
+    )
+    def test_continuation_is_joined_only_where_bash_joins(self, guard, gh_base, command):
+        calls = gh_base("main")
+        _asks_then_denies(guard, command)
+        assert len(calls) == 1, command
+
+    def test_continuation_joins_flags(self, guard, gh_base):
+        gh_base("develop")
+        _asks_then_denies(guard, "gh pr create \\\n  --base main --fill")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo '<<EOF'\ngh pr merge 5\nEOF",  # quoted opener
+            "echo x # <<EOF\ngh pr merge 5\nEOF",  # opener in a comment
+            "cat <<EOF\nbody\ngh pr merge 5",  # unterminated: the text stays
+        ],
+    )
+    def test_heredoc_body_is_dropped_only_when_real(self, guard, gh_base, command):
+        gh_base("main")
+        _asks_then_denies(guard, command)
+
+    def test_terminated_heredoc_body_is_text(self, guard, gh_base):
+        calls = gh_base("main")
+        command = "cat > notes.md <<'EOF'\ngh pr merge 5\nEOF\ngh pr view 5"
+        assert guard.decide(_bash(command)).decision == guard.ALLOW
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "timeout 5 gh pr merge 1 'unbalanced",
+            "if gh pr merge 1 'x; then :; fi",
+            "! gh api -X PUT repos/o/r/pulls/1/merge 'x",
+            "xargs gh pr create 'x",
+        ],
+    )
+    def test_wrapper_word_is_command_position_when_unparseable(self, guard, gh_base, command):
+        gh_base("develop")
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ["timeout 5 gh pr list 'unbalanced", "echo gh pr merge 'x", "if gh pr view 1 'x; then :; fi"],
+    )
+    def test_unparseable_without_a_gated_verb_is_quiet(self, guard, gh_base, command):
+        gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+
+    @pytest.mark.parametrize("repo", ["--help", "-x/y", "a b/c", "o/r;x"])
+    def test_create_repo_must_look_like_a_repo(self, guard, gh_base, repo):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, f"gh pr create -R '{repo}' --fill")
+        assert calls == []
+
+    def test_create_repo_lookup_ends_options(self, guard, gh_base):
+        calls = gh_base("develop")
+        assert guard.decide(_bash("gh pr create -R o/r --fill")).decision == guard.ALLOW
+        assert calls == [["repo", "view", "--json", "defaultBranchRef", "--jq",
+                          ".defaultBranchRef.name", "--", "o/r"]]
+
+
 class TestKnownLimits:
     """Forms deliberately not defended (#187): the rule guards against
     accidents, not a command assembled to avoid it. These assert current
@@ -977,6 +1101,8 @@ class TestKnownLimits:
             "python3 -c 'import os; os.system(\"gh pr merge 1\")'",  # an interpreter
             "cat <<X | bash\ngh pr merge 1\nX",  # a script fed through a heredoc
             'gh api -X PUT "repos/o/r/issues/$X"',  # what $X holds is not reasoned about
+            "g\"h\" pr merge 1 'unbalanced",  # split quoting on an unparseable line
+            "gh mymerge 1",  # a gh alias or extension
         ],
     )
     def test_crafted_forms_are_not_seen(self, guard, gh_base, command):

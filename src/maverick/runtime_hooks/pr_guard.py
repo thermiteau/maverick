@@ -7,29 +7,35 @@ autonomous mode.
 
 **Threat model: accidents, not attacks.** The rule stops an agent from
 merging, opening or retargeting a pull request into a protected branch by
-mistake. It does not see a command assembled to avoid it: a value hidden in
-a shell variable inside an API path, split quoting, a ``gh`` alias or
-extension, or a merge run from a script or interpreter. Where an honest
-command is ambiguous — ``gh pr merge "$PR"``, a non-literal base, a
-GraphQL query built from a variable — it asks.
+mistake. It does not see a command assembled to avoid it. These are the
+documented limits, the same list as in ``mav-scope-boundaries``:
 
-Three passes over one command line, with heredoc bodies removed first (they
-are text, not commands):
+- a value hidden in a shell variable inside an API path;
+- the command word held in a variable (``$G pr merge``);
+- split quoting (``g"h" pr merge``) on a line the tokenizer cannot read;
+- a ``gh`` alias or extension (``gh mymerge 1``);
+- a merge run from a script or interpreter.
+
+Where an honest command is ambiguous (``gh pr merge "$PR"``, a non-literal
+base, a GraphQL query built from a variable) it asks.
+
+The command line is first read as bash reads it (:mod:`.pr_guard_shell`:
+continuations joined, heredoc bodies removed). Then:
 
 1. **Structured.** Each simple command whose command word is ``gh`` (or
-   Maverick's ``maverick gh-app gh`` wrapper) is judged. A pull request's
-   base is resolved with one ``gh`` call (:func:`_gh_output`).
-2. **Context.** Earlier commands on the same line that could change which
+   Maverick's ``maverick gh-app gh`` wrapper), after any shell keyword or
+   wrapper (``if``, ``!``, ``timeout 5``, ``xargs``), is judged. A pull
+   request's base is resolved with one ``gh`` call (:func:`_gh_output`).
+2. **Substitutions.** The command inside each double-quoted ``$( … )`` or
+   backticks is judged the same way, recursively.
+3. **Context.** Earlier commands on the same line that could change which
    pull request the lookup sees (environment, ``source``, gh state, a
    directory or branch change) mean no lookup: ask.
-3. **Backstop.** A ``gh`` in a command position the structured pass cannot
-   judge — after a wrapper or shell keyword (``timeout 5 gh``, ``if gh``),
-   or opening a command substitution — followed by a merge-like word asks.
-   Quoted text is never a command.
+4. **Fallback.** A line the tokenizer cannot read asks only if it runs
+   ``gh pr merge``, ``create``, ``edit`` or ``gh api`` in command position.
 
 ``gh api`` writes are judged in :mod:`.pr_guard_api`.
 """
-
 from __future__ import annotations
 
 import os
@@ -45,7 +51,6 @@ from maverick.runtime_hooks.pr_guard_api import (
     API_VALUES,
     GH_PLACEHOLDER_RE,
     HOST_RE,
-    MUTATIONS,
     UNREADABLE,
     Parsed,
     api_reason,
@@ -55,6 +60,7 @@ from maverick.runtime_hooks.pr_guard_api import (
     parse,
     unresolved,
 )
+from maverick.runtime_hooks.pr_guard_shell import executable_text, prepare, substitutions
 
 __all__ = ["UNREADABLE", "command_reason"]
 
@@ -156,103 +162,11 @@ def _live_specials(command: str) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# Heredocs and executable text
-# ---------------------------------------------------------------------------
-
-_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-
-
-def _strip_heredocs(command: str) -> str:
-    """*command* without heredoc bodies: their lines are text, not commands."""
-    out: list[str] = []
-    pending: list[str] = []
-    for line in command.split("\n"):
-        if pending:
-            if line.strip() == pending[0]:
-                pending.pop(0)
-            continue
-        out.append(line)
-        pending.extend(m.group(2) for m in _HEREDOC_RE.finditer(line))
-    return "\n".join(out)
-
-
-def _executable_text(command: str) -> str:
-    """*command* with quoted text blanked, keeping command substitutions.
-
-    ``"ready to merge"`` becomes a blank; ``"$(gh pr merge 1)"`` keeps
-    ``$(gh pr merge 1)``, which the shell runs.
-    """
-    out: list[str] = []
-    quote = None
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if quote == "'":
-            if ch == "'":
-                quote = None
-                out.append(" ")
-        elif quote == '"':
-            if ch == "\\":
-                i += 1
-            elif ch == '"':
-                quote = None
-                out.append(" ")
-            elif command.startswith("$(", i) or ch == "`":
-                end = _substitution_end(command, i)
-                out.append(" " + command[i:end] + " ")
-                i = end - 1
-        elif ch == "\\":
-            out.append(command[i:i + 2])
-            i += 1
-        elif ch in "'\"":
-            quote = ch
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _substitution_end(command: str, start: int) -> int:
-    """Index just past the ``$( … )`` or backtick span starting at *start*."""
-    if command[start] == "`":
-        end = command.find("`", start + 1)
-        return len(command) if end < 0 else end + 1
-    depth = 0
-    for j in range(start + 1, len(command)):
-        if command[j] == "(":
-            depth += 1
-        elif command[j] == ")":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-    return len(command)
-
-
-_MERGE_LIKE = (
-    r"(?<![\w-])merge(?![\w-])|(?<![\w-])--base|(?<![\w-])-B|"
-    r"(?<![\w-])set-default(?![\w-])|" + "|".join(MUTATIONS)
-)
-_MERGE_LIKE_RE = re.compile(_MERGE_LIKE)
-_GH_WORD = r"(?:\S*/)?gh(?![\w-])"
-#: gh opening a command substitution: the structured pass sees it only when
-#: the substitution is unquoted.
-_SUBSTITUTED_GH_RE = re.compile(
-    r"(?:\$\(|`)\s*" + _GH_WORD + r"[^;&|\n)`]*?(?:" + _MERGE_LIKE + ")"
-)
-#: gh at the start of any command, for lines the tokenizer cannot read.
-_COMMAND_GH_RE = re.compile(
-    r"(?:^|[;&|(\n`]|\$\()\s*(?:[A-Za-z_]\w*=\S*\s+)*"
-    r"(?:(?:uv\s+run\s+)?(?:\S*/)?maverick\s+gh-app\s+)?" + _GH_WORD
-    + r"[^;&|\n]*?(?:" + _MERGE_LIKE + ")"
-)
-
-# ---------------------------------------------------------------------------
 # Context: inline environment, working directory, earlier commands
 # ---------------------------------------------------------------------------
 
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
-_REPO_RE = re.compile(r"^(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9.-]*/)?[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
 
 #: Variables that could point the lookup at another binary, account, config,
 #: repository or checkout. GH_REPO/GH_HOST inline on the gh call itself are
@@ -327,24 +241,52 @@ def _context(prefix: list[str], known_dir: bool, taint: _Taint) -> _Context:
 # Entry point
 # ---------------------------------------------------------------------------
 
-_UNJUDGED = (
-    "a gh command that may open, retarget or merge a pull request runs behind "
-    "a wrapper, shell keyword or command substitution the guard does not "
-    "parse, so it is treated as targeting a protected branch"
+_UNREAD_GH = (
+    "a gh command that may open, retarget or merge a pull request runs where "
+    "the guard cannot read it, so it is treated as targeting a protected branch"
 )
 _UNPARSEABLE = (
-    "cannot parse this command, and it runs gh near a merge-like word, so it "
-    "is treated as opening, retargeting or merging a pull request into a "
-    "protected branch"
+    "cannot parse this command, and it runs gh pr merge, create, edit or api, "
+    "so it is treated as opening, retargeting or merging a pull request into "
+    "a protected branch"
 )
 
+#: For lines the tokenizer cannot read: gh in command position (after a
+#: separator, a substitution, or a known wrapper or keyword) running a verb
+#: that can merge, open or retarget a pull request.
+_FALLBACK_RE = re.compile(
+    r"(?:^|[;&|(\n`]|\$\()\s*"
+    r"(?:(?:[A-Za-z_]\w*=\S*|timeout(?:\s+-\S+)*\s+\S+|env|sudo|nice|xargs|if|then|do|"
+    r"!|time|nohup|command|exec|(?:uv\s+run\s+)?(?:\S*/)?maverick\s+gh-app)\s+(?:-\S+\s+)*)*"
+    r"(?:\S*/)?gh(?:\s+--)?(?:\s+-\S+(?:\s+[^\s-]\S*)?)*?\s+(?:pr\s+(?:merge|create|edit)|api)\b"
+)
+
+#: Shell keywords, and wrappers that run the rest of their words as a
+#: command (with the options that take a value). They are peeled off so
+#: ``timeout 5 gh pr merge 5`` is judged as ``gh pr merge 5``.
+_KEYWORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "{"})
+_WRAPPERS: dict[str, tuple[str, ...]] = {
+    "timeout": ("-s", "--signal", "-k", "--kill-after"),
+    "nice": ("-n", "--adjustment"),
+    "xargs": ("-n", "-I", "-L", "-P", "-d", "-s", "-E", "-a", "--max-args", "--replace",
+              "--max-lines", "--max-procs", "--delimiter", "--arg-file", "--eof"),
+    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
+    "watch": ("-n", "--interval"),
+    "exec": ("-a",),
+}
+#: Stands for the arguments ``xargs`` appends: unknown, and never literal.
+_XARGS_INPUT = "\\xargs-input"
+_GATED_PATHS = (["pr", "merge"], ["pr", "create"], ["pr", "edit"])
+_MAX_DEPTH = 3
+
 Tokenize = Callable[[str], "list[list[str]] | None"]
+Strip = Callable[[list[str]], list[str]]
 
 
 def command_reason(
     command: str,
     tokenize: Tokenize,
-    strip: Callable[[list[str]], list[str]],
+    strip: Strip,
     cwd: Path,
     protected: tuple[str, ...],
     moves_dir: bool = False,
@@ -353,20 +295,56 @@ def command_reason(
 
     *tokenize* splits a command into the words of each simple command (nested
     ``bash -c`` scripts included), or returns ``None`` when it cannot.
-    *strip* drops env assignments and wrappers. Never raises: an internal
-    error is itself a reason to ask.
+    *strip* drops env assignments and transparent wrappers. Never raises: an
+    internal error is itself a reason to ask.
     """
     try:
-        # Bash drops a backslash-newline; the tokenizer would split there.
-        text = _strip_heredocs(command).replace("\\\n", "")
-        segments = tokenize(text)
-        if segments is None:
-            return _UNPARSEABLE if _COMMAND_GH_RE.search(_executable_text(text)) else None
-        if _SUBSTITUTED_GH_RE.search(_executable_text(text)):
-            return _UNJUDGED
-        return _judge(text, segments, strip, cwd, protected, moves_dir)
+        return _judge_text(command, tokenize, strip, cwd, protected, moves_dir, 0)
     except Exception:
         return UNREADABLE
+
+
+def _judge_text(
+    command: str, tokenize: Tokenize, strip: Strip, cwd: Path,
+    protected: tuple[str, ...], moves_dir: bool, depth: int,
+) -> str | None:
+    """Judge *command*, and each command substitution inside it, the same way."""
+    text = prepare(command)
+    segments = tokenize(text)
+    if segments is None:
+        return _UNPARSEABLE if _FALLBACK_RE.search(executable_text(text)) else None
+    for inner in substitutions(text):
+        if depth >= _MAX_DEPTH:
+            if _FALLBACK_RE.search(executable_text(inner)):
+                return _UNREAD_GH
+            continue
+        why = _judge_text(inner, tokenize, strip, cwd, protected, moves_dir, depth + 1)
+        if why:
+            return why
+    return _judge(text, segments, strip, cwd, protected, moves_dir)
+
+
+def _peel(words: list[str], strip: Strip) -> tuple[list[str], bool]:
+    """*words* without leading keywords and wrappers; True if xargs feeds them."""
+    from_xargs = False
+    while words:
+        name = Path(words[0]).name
+        if words[0] in _KEYWORDS:
+            words = words[1:]
+        elif name in _WRAPPERS:
+            takes_value = _WRAPPERS[name]
+            words = words[1:]
+            while words and words[0].startswith("-") and words[0] != "-":
+                flag = words.pop(0)
+                if flag in takes_value and words:
+                    words.pop(0)
+            if name == "timeout" and words:
+                words = words[1:]  # the duration
+            from_xargs = from_xargs or name == "xargs"
+            words = strip(words)
+        else:
+            break
+    return words, from_xargs
 
 
 def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
@@ -394,26 +372,31 @@ def _gh_call(stripped: list[str]) -> tuple[list[str], int] | None:
     return None
 
 
-def _judge(command, segments, strip, cwd, protected, moves_dir) -> str | None:
+def _judge(
+    command: str, segments: list[list[str]], strip: Strip, cwd: Path,
+    protected: tuple[str, ...], moves_dir: bool,
+) -> str | None:
     lit = _Literal(command)
     taint = _Taint()
     for words in segments:
-        stripped = strip(words)
-        call = _gh_call(stripped)
-        offset = len(words) - len(stripped)
+        peeled, from_xargs = _peel(strip(words), strip)
+        call = _gh_call(peeled)
+        offset = len(words) - len(peeled)
         if call is not None:
+            args = call[0] + ([_XARGS_INPUT] if from_xargs else [])
             ctx = _context(words[:offset], not moves_dir, taint)
-            why = _reason(call[0], ctx, cwd, protected, lit)
+            why = _reason(args, ctx, cwd, protected, lit)
             if why:
                 return why
         gh_word = offset + call[1] if call is not None else -1
         for i, word in enumerate(words):
-            # gh after a wrapper or keyword (`timeout 5 gh`, `if gh`, `xargs gh`).
-            if i != gh_word and Path(word).name == "gh" and _MERGE_LIKE_RE.search(
-                " ".join(words[i + 1:])
-            ):
-                return _UNJUDGED
-        taint.update(words, stripped)
+            # A gh the peeling did not reach (an unknown wrapper): ask only
+            # if it runs a verb that can merge, open or retarget.
+            if i != gh_word and Path(word).name == "gh":
+                path = _command_path(words[i + 1:])[1]
+                if path[:2] in _GATED_PATHS or path[:1] == ["api"]:
+                    return _UNREAD_GH
+        taint.update(words, peeled)
     return None
 
 
@@ -479,7 +462,9 @@ def _command_path(args: list[str]) -> tuple[list[str], list[str], list[str]]:
     return head, path, rest
 
 
-def _reason(args: list[str], ctx: _Context, cwd: Path, protected: tuple[str, ...], lit) -> str | None:
+def _reason(
+    args: list[str], ctx: _Context, cwd: Path, protected: tuple[str, ...], lit: _Literal,
+) -> str | None:
     head_args, path, rest = _command_path(args)
     head = parse(head_args, _GLOBAL_VALUES, _GLOBAL_BOOLS)
     if not all(lit(w) for w in path):
@@ -512,15 +497,22 @@ def _reason(args: list[str], ctx: _Context, cwd: Path, protected: tuple[str, ...
     return None
 
 
-def _repo(head: Parsed, parsed: Parsed, lit) -> tuple[str | None, bool]:
-    """The ``--repo`` given anywhere, and whether it was unreadable."""
+def _repo(head: Parsed, parsed: Parsed, lit: _Literal) -> tuple[str | None, bool]:
+    """The ``--repo`` given anywhere, and whether it was unreadable.
+
+    It is passed to the guard's own lookup, so it must look like
+    ``[HOST/]OWNER/REPO``.
+    """
     values = head.values.get("repo", []) + parsed.values.get("repo", [])
-    if len(set(values)) > 1 or not all(lit(v) for v in values):
+    if len(set(values)) > 1 or not all(lit(v) and _REPO_RE.match(v) for v in values):
         return None, True
     return (values[-1] if values else None), False
 
 
-def _merge(head, parsed, ctx, cwd, protected, lit) -> str | None:
+def _merge(
+    head: Parsed, parsed: Parsed, ctx: _Context, cwd: Path,
+    protected: tuple[str, ...], lit: _Literal,
+) -> str | None:
     if "disable-auto" in parsed.booleans:
         return None
     repo, unreadable = _repo(head, parsed, lit)
@@ -542,7 +534,10 @@ def _merge(head, parsed, ctx, cwd, protected, lit) -> str | None:
     return base_reason("gh pr merge", _gh_output(cwd, query, ctx.env), protected)
 
 
-def _create(head, parsed, ctx, cwd, protected, lit) -> str | None:
+def _create(
+    head: Parsed, parsed: Parsed, ctx: _Context, cwd: Path,
+    protected: tuple[str, ...], lit: _Literal,
+) -> str | None:
     repo, unreadable = _repo(head, parsed, lit)
     base = parsed.one("base")
     if unreadable or key_flag_confusion(parsed) or (base is not None and not lit(base)):
@@ -552,6 +547,6 @@ def _create(head, parsed, ctx, cwd, protected, lit) -> str | None:
     # No --base: gh opens the pull request against the default branch.
     if not ctx.lookup_allowed or not (ctx.known_dir or repo or "GH_REPO" in ctx.env):
         return unresolved("gh pr create")
-    query = ["repo", "view", *([repo] if repo else [])]
-    query += ["--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+    query = ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+    query += ["--", repo] if repo else []
     return base_reason("gh pr create", _gh_output(cwd, query, ctx.env), protected)

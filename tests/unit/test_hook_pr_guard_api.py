@@ -199,3 +199,15 @@ class TestRepositoriesById:
         calls = gh_base("main")
         assert guard.decide(_bash(command)).decision == guard.ALLOW, command
         assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'gh api -X PUT "repos/$REPO/pulls/$N" -f body=x',
+            'gh api -X POST "repos/o/r/pulls/$N" -f body=x',
+            'gh api --method PUT "repos/o/r/pulls/$N"',
+        ],
+    )
+    def test_only_patch_relaxes_a_non_literal_pull(self, guard, gh_base, command):
+        gh_base("develop")
+        _asks_then_denies(guard, command)
