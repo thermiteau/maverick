@@ -159,4 +159,4 @@ Keep the whole reply short. No code, no logs, no diff.
 - Do not review your own work for security.
 - Do not run anything in the background and return before it finishes.
 
-<!-- maverick-plugin-version: 5.3.2-dev -->
+<!-- maverick-plugin-version: 5.4.0 -->
