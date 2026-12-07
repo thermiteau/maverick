@@ -12,6 +12,7 @@ printed raw, truncated.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -19,8 +20,22 @@ RESULT_CHARS = 300
 RAW_CHARS = 500
 
 
+_SECRETS = [
+    (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
+    (re.compile(r"(?i)\b(\w*(?:KEY|TOKEN|SECRET))=[^\s\"']+"), r"\1=***"),
+    (re.compile(r"(?i)(Authorization:\s*)(?:(?:Bearer|Basic|token)\s+)?[^\s\"']+"), r"\1***"),
+]
+
+
+def redact(text: str) -> str:
+    """Mask secrets before truncation: a cut-off secret escapes log masking."""
+    for pattern, replacement in _SECRETS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _short(text: str, limit: int) -> str:
-    text = text.replace("\n", "\\n")
+    text = redact(text).replace("\n", "\\n")
     return text if len(text) <= limit else text[:limit] + "…"
 
 

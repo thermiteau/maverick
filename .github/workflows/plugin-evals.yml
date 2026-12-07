@@ -111,11 +111,17 @@ jobs:
             --max-cost-usd 5
 
       # --keep-temp leaves each run's trace on the runner. Print failed runs'
-      # transcripts to the job log only (GitHub masks secrets there); the
-      # traces are never uploaded with the artifact.
+      # transcripts to the job log only (GitHub masks secrets there, and the
+      # printer redacts key-like strings before truncating); this step has no
+      # secret in its env, and the traces are never uploaded.
       - name: Print failed runs' transcripts
         if: always() && steps.key.outputs.present == 'true'
         run: python3 -I evals/print_traces.py evals/results/ci/result.json || true
+
+      # The kept sandboxes hold the traces: remove them once printed.
+      - name: Remove the kept run directories
+        if: always() && steps.key.outputs.present == 'true'
+        run: rm -rf "${TMPDIR:-/tmp}"/claude-eval-*
 
       # A run that stops at its case's max_turns is a budget problem, not a
       # behaviour failure: flag runs within one turn of the cap. Reads only
@@ -143,6 +149,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: plugin-evals-${{ github.sha }}
-          path: evals/results/ci/
+          # By name, so nothing --keep-temp leaves behind can be uploaded.
+          path: |
+            evals/results/ci/result.json
+            evals/results/ci/aggregate-result.json
+            evals/results/ci/report.html
           if-no-files-found: warn
           retention-days: 90

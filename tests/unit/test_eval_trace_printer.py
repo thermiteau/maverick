@@ -68,3 +68,33 @@ def test_formats_calls_results_and_final_text():
 def test_unknown_shape_prints_raw_truncated():
     out = print_traces.format_trace([_line({"odd": "y" * 900})])
     assert len(out) == 1 and out[0].startswith("RAW ") and len(out[0]) <= 4 + 501
+
+
+FAKE_KEY = "sk-ant-api03-" + "A1b2_C3d4-" * 8
+
+
+def test_redacts_provider_key_and_assignments():
+    text = f"x {FAKE_KEY} ANTHROPIC_API_KEY=abc123def GH_TOKEN=ghp_zzz Authorization: Bearer tok.en"
+    out = print_traces.redact(text)
+    assert "sk-ant" not in out and "abc123def" not in out and "ghp_zzz" not in out
+    assert "tok.en" not in out
+    assert "ANTHROPIC_API_KEY=***" in out and "Authorization: ***" in out
+
+
+def test_redacts_before_truncating_a_straddling_secret():
+    # The key starts just before the truncation boundary: truncating first
+    # would leave a partial key that GitHub's masking no longer recognises.
+    command = "y" * 490 + " " + FAKE_KEY
+    line = json.dumps(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}]
+            },
+        }
+    )
+    out = print_traces.format_trace([line])
+    assert len(out) == 1
+    assert "sk-ant" not in out[0] and "A1b2" not in out[0]
+    raw = print_traces.format_trace(["not json " + "z" * 488 + FAKE_KEY])
+    assert "sk-ant" not in raw[0] and "A1b2" not in raw[0]
