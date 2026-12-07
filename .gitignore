@@ -10,4 +10,5 @@ maverick.egg-info/
 prototyping/
 node_modules/
 .ruff_cache/
-temp/evals/results/
+temp/
+evals/results/
