@@ -22,7 +22,7 @@ src/maverick/skills/<skill-name>/
   └── body.md.j2       # Jinja2 template — the skill content
 
 src/maverick/agents/<agent-name>/
-  ├── config.py        # AgentConfig — runtime-neutral metadata (description, skills, read_only)
+  ├── config.py        # AgentConfig — runtime-neutral metadata (description, skills, read_only, writable_paths)
   └── body.md.j2       # Jinja2 template — the agent prompt
 ```
 

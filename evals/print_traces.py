@@ -27,11 +27,13 @@ _SECRETS = [
         re.compile(r"(?i)\b(\w*(?:KEY|TOKEN|SECRET|PASSWORD))=(\\?[\"']?)[^\s\"'\\]+"),
         r"\1=\2***",
     ),
-    # "api_key": "value", "token": "value", "authorization": "value", raw or escaped.
+    # "api_key": "value", "x-api-key": "value", "authorization": "value", raw
+    # or escaped, and the Python-dict 'api_key': 'value'. The value runs to
+    # its own closing quote, so an apostrophe inside a "…" value is masked too.
     (
         re.compile(
-            r'(?i)(\\?"(?:\w*(?:key|token|secret|password)|authorization)\\?"\s*:\s*\\?")'
-            r'[^"\\]+'
+            r"""(?i)(\\?(["'])(?:[\w-]*(?:key|token|secret|password)|authorization)\\?\2"""
+            r"""\s*:\s*\\?(["']))(?:(?!\3)[^\\])+"""
         ),
         r"\1***",
     ),

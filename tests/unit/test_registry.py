@@ -200,6 +200,18 @@ class TestBuildAgentFrontmatter:
         parsed = _parse_frontmatter(_build_agent_frontmatter(agent) + "\n")
         assert parsed["disallowedTools"] == "Edit, Write, NotebookEdit, Agent"
 
+    def test_writable_paths_keeps_write_but_not_edit(self):
+        """#191: an agent that must create its posted body keeps Write only."""
+        agent = AgentConfig(
+            name="agent-ro",
+            description="d",
+            read_only=True,
+            writable_paths=[".maverick/tmp/*"],
+            claude=ClaudeAgentOptions(disallowed_tools=["Agent"]),
+        )
+        parsed = _parse_frontmatter(_build_agent_frontmatter(agent) + "\n")
+        assert parsed["disallowedTools"] == "Edit, NotebookEdit, Agent"
+
     def test_claude_options_are_not_core_fields(self):
         """Runtime-only options must not be settable as core fields."""
         with pytest.raises(TypeError):
@@ -764,3 +776,87 @@ class TestRenderTarget:
         assert (tmp_path / "LICENSE").is_file()
         # The marketplace stays in the core repo.
         assert not (tmp_path / ".claude-plugin" / "marketplace.json").exists()
+
+
+#: Claude Code tool names a template might tell an agent to use.
+_CLAUDE_TOOLS = (
+    "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Glob", "Grep",
+    "WebFetch", "WebSearch", "Agent", "Task", "TodoWrite", "Skill",
+)
+_TOOL = "(" + "|".join(_CLAUDE_TOOLS) + ")"
+#: "the **Write tool**", "the `Edit` tool", "use NotebookEdit", "run Write on".
+#: Case-sensitive: tool names are capitalised, so prose ("write the file",
+#: "Write the body to") is not an instruction to use a tool.
+_TOOL_INSTRUCTION = re.compile(
+    rf"\b{_TOOL}\b[`*]*\s+tool\b"
+    rf"|\b(?:[Uu]se|[Uu]sing|[Ww]ith|[Cc]all|[Cc]alling|[Vv]ia|[Rr]un|[Rr]unning|[Ii]nvoke)"
+    rf"\s+(?:the\s+)?[`*]*{_TOOL}\b(?![-.])"
+)
+
+
+def _instructed_tools(text: str) -> set[str]:
+    return {a or b for a, b in _TOOL_INSTRUCTION.findall(text)}
+
+
+def _denied_tools(frontmatter: dict) -> set[str]:
+    """Tools the rendered Claude Code frontmatter takes away from the agent."""
+    denied = {t.strip() for t in frontmatter.get("disallowedTools", "").split(",") if t.strip()}
+    if frontmatter.get("tools"):
+        allowed = {t.strip() for t in frontmatter["tools"].split(",")}
+        denied |= set(_CLAUDE_TOOLS) - allowed
+    return denied
+
+
+class TestAgentTemplatesUseOnlyTheirTools:
+    """#191: the planner was told to use the Write tool its read_only
+    frontmatter denied, so the checklist path could never post. Each agent's
+    rendered prompt, and every skill preloaded into it, may only instruct
+    tools its frontmatter leaves it."""
+
+    @pytest.fixture(scope="class")
+    def rendered(self, tmp_path_factory) -> dict[str, tuple[dict, str]]:
+        out = tmp_path_factory.mktemp("render")
+        skills = {s.name: s for s in discover_skills()}
+        skill_text = {
+            name: render_skill(s, output_dir=out / "skills").read_text()
+            for name, s in skills.items()
+        }
+        result = {}
+        for agent in discover_agents():
+            content = render_agent(agent, output_dir=out / "agents").read_text()
+            text = "\n".join([content, *(skill_text[s] for s in agent.skills)])
+            result[agent.name] = (_parse_frontmatter(content), text)
+        return result
+
+    @pytest.mark.parametrize("name", sorted(ALL_AGENT_NAMES))
+    def test_no_instruction_names_a_denied_tool(self, rendered, name):
+        frontmatter, text = rendered[name]
+        clash = _instructed_tools(text) & _denied_tools(frontmatter)
+        assert not clash, f"{name} is told to use {sorted(clash)}, which its frontmatter denies"
+
+    @pytest.mark.parametrize(
+        "text, tools",
+        [
+            ("Write the body with the **Write tool** to a file", {"Write"}),
+            ("apply it with the `Edit` tool", {"Edit"}),
+            ("use NotebookEdit on the cell", {"NotebookEdit"}),
+            ("explore with Glob/Grep/Read", {"Glob"}),
+            ("Edit is denied; the Write-tool rule", set()),
+            ("read the file, then edit it", set()),
+            ("run Write on `.maverick/tmp/x.md`", {"Write"}),
+            ("call the Write tool once", {"Write"}),
+            ("using Write, create the body", {"Write"}),
+            ("Use `Edit` for the fix", {"Edit"}),
+            ("write the file, then post it", set()),
+            ("Write the body to `.maverick/tmp/`", set()),
+            ("run the tests with make", set()),
+        ],
+    )
+    def test_detector(self, text, tools):
+        assert _instructed_tools(text) == tools
+
+    def test_detector_catches_a_read_only_writer(self):
+        agent = AgentConfig(name="agent-ro", description="d", read_only=True)
+        frontmatter = _parse_frontmatter(_build_agent_frontmatter(agent) + "\n")
+        clash = _instructed_tools("Write it with the Write tool.") & _denied_tools(frontmatter)
+        assert clash == {"Write"}

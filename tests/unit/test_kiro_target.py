@@ -96,6 +96,18 @@ class TestKiroFrontmatter:
         assert "permissions" not in fm
         assert fm["resources"] == ["file://.kiro/steering/**/*.md"]
 
+    def test_writable_paths_exempts_globs_from_the_write_deny(self):
+        """#191: the planner and analyst create their posted body only."""
+        agent = AgentConfig(
+            name="agent-p", description="d", read_only=True,
+            writable_paths=[".maverick/tmp/*"],
+        )
+        fm = _frontmatter(_build_agent_frontmatter(agent, KIRO) + "\n")
+        assert fm["tools"] == ["read", "write", "shell", "web"]
+        assert fm["permissions"]["rules"] == [
+            {"capability": "fs_write", "effect": "deny", "exclude": [".maverick/tmp/*"]}
+        ]
+
     def test_claude_options_ignored(self):
         agent = AgentConfig(
             name="agent-x", description="d",

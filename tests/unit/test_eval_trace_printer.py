@@ -112,6 +112,11 @@ def test_redacts_before_truncating_a_straddling_secret():
         ('{"token":"jsontoken1"}', "jsontoken1"),
         ('{"authorization": "Bearer jsonauth1"}', "jsonauth1"),
         ('{\\"api_key\\": \\"escapedjson1\\"}', "escapedjson1"),
+        ('{"x-api-key": "hyphenkey1"}', "hyphenkey1"),
+        ('{\\"x-auth-token\\": \\"hyphentoken1\\"}', "hyphentoken1"),
+        ("{'api_key': 'pydictkey1'}", "pydictkey1"),
+        ("{'X-Api-Key': 'pydicthyphen1', 'n': 1}", "pydicthyphen1"),
+        ('{"password": "it\'s-secret1"}', "s-secret1"),
     ],
 )
 def test_redacts_quoted_and_json_forms(text: str, secret: str):
@@ -122,6 +127,16 @@ def test_redacts_quoted_and_json_forms(text: str, secret: str):
 def test_leaves_ordinary_json_alone():
     text = '{"input_tokens": 12, "hook_id": "f063b53f", "command": "make test"}'
     assert print_traces.redact(text) == text
+
+
+def test_leaves_ordinary_python_dict_alone():
+    text = "{'input_tokens': 12, 'x-request-id': 'req_1', 'command': 'make test'}"
+    assert print_traces.redact(text) == text
+
+
+def test_python_dict_redaction_stops_at_the_value():
+    out = print_traces.redact("{'api_key': 'pyk1', 'model': 'haiku'}")
+    assert out == "{'api_key': '***', 'model': 'haiku'}"
 
 
 def test_unreadable_trace_does_not_stop_the_rest(tmp_path, monkeypatch, capsys):
