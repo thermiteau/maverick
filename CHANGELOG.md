@@ -14,9 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into a protected base ask in interactive sessions and are denied in
   autonomous mode, like a push; so do `gh pr edit --base`, `gh api` PATCHes
   that set `base`, and GraphQL merge/retarget mutations. The base is resolved
-  with one `gh` call; an unresolvable base, an unreadable flag, a hidden
-  working directory or an inline environment that could redirect the lookup
-  is treated as protected. The guard also finds
+  with one `gh` call. Anything about a pull-request merge, creation or
+  retarget the guard cannot read literally asks, including a `gh` behind a
+  wrapper or shell keyword and earlier commands on the line that change the
+  environment, repository or branch. The guard also finds
   `.maverick/config.json` by walking up to the repository (or worktree)
   root, so a session started in a subfolder uses the project's
   `protected_branches` rather than the defaults (dnh#1787).

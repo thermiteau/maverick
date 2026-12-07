@@ -207,7 +207,7 @@ class TestPullRequestsIntoProtectedBranches:
         calls = gh_base("develop")
         guard.decide(_bash("gh pr merge 42 -R o/r --squash"))
         assert calls == [
-            ["pr", "view", "42", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName"]
+            ["pr", "view", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName", "--", "42"]
         ]
         calls.clear()
         guard.decide(_bash("gh api -X PUT repos/o/r/pulls/42/merge"))
@@ -346,7 +346,7 @@ class TestPullRequestFlagSpellings:
         calls = gh_base("develop")
         assert guard.decide(_bash("gh -R o/r pr merge 1")).decision == guard.ALLOW
         assert calls == [
-            ["pr", "view", "1", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName"]
+            ["pr", "view", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName", "--", "1"]
         ]
 
     @pytest.mark.parametrize(
@@ -567,6 +567,255 @@ class TestPullRequestRuleFailsClosed:
 
         monkeypatch.setattr(scope_guard.Path, "resolve", loop)
         assert guard._project_config_path(tmp_path) == tmp_path / ".maverick" / "config.json"
+
+
+def _asks_then_denies(guard, command: str) -> None:
+    """ASK in an interactive session, DENY under MAVERICK_AUTONOMOUS=1."""
+    call = _bash(command)
+    verdict = guard.decide(call)
+    assert verdict.decision == guard.ASK, command
+    resolved = guard.resolve(verdict, call, env={"MAVERICK_AUTONOMOUS": "1"})
+    assert resolved.decision == guard.DENY, command
+
+
+class TestPullRequestLiteralOrAsk:
+    """#187 round 3: anything about a PR merge the guard cannot read literally asks."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # Non-literal command path.
+            "gh pr $VERB 1",
+            "gh pr $'merge' 1",
+            "gh $CMD merge 1",
+            "gh pr mer\\\nge 1",
+            "gh pr {merge,view} 1",
+            # Non-literal values the decision depends on.
+            "gh pr create -B {main,x} --fill",
+            "gh pr create --base {main,develop}",
+            "gh pr edit 5 --base $BASE",
+            'gh pr merge "$URL"',
+            "gh pr merge 1 -R $REPO",
+            'gh api -X PUT "repos/$REPO/pulls/$PR/merge"',
+            "gh api -X $METHOD repos/o/r/pulls/1/merge",
+            'gh api graphql -f query="$Q"',
+            'gh api graphql -F query="$(cat f)"',
+            "gh api -X PUT repos/o/r/pulls/*/merge",
+        ],
+    )
+    def test_non_literal_asks_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api -X PATCH repos/o/r/pulls/5 -f base=develop -f base=main",
+            "gh api -X PATCH repos/o/r/pulls/5 -f base=main -F base[]=develop",
+            "gh api -X PATCH repos/o/r/pulls/5 -f 'base[]=main'",
+            "gh api repos/o/r/pulls -f head=feat/x -f base=main",
+            "gh api repos/o/r/pulls -f head=feat/x",
+            "gh api repos/o/r/pulls --input pr.json",
+        ],
+    )
+    def test_base_fields_ask(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    def test_create_pr_via_api_into_unprotected_base_allowed(self, guard, gh_base):
+        calls = gh_base("main")
+        verdict = guard.decide(_bash("gh api repos/o/r/pulls -f head=feat/x -f base=develop"))
+        assert verdict.decision == guard.ALLOW
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "graphql",
+            "/graphql",
+            "api/graphql",
+            "/api/graphql",
+            "https://api.github.com/graphql",
+            "https://ghe.example.com/api/graphql",
+            "graphql?x=1",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            "mergePullRequest", "enablePullRequestAutoMerge", "updatePullRequest",
+            "enqueuePullRequest", "mergeBranch", "createCommitOnBranch", "updateRef",
+            "updateRefs", "createRef",
+        ],
+    )
+    def test_graphql_mutations_in_every_spelling_ask(self, guard, gh_base, endpoint, mutation):
+        calls = gh_base("develop")
+        _asks_then_denies(
+            guard, f"gh api {endpoint} -f query='mutation {{ {mutation}(input: {{}}) {{ x }} }}'"
+        )
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api repos/o/r/merges -f base=main -f head=feat/x",
+            "gh api -X POST /repos/o/r/merges -f base=develop -f head=x",
+            "gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc",
+            "gh api repos/o/r/git/refs -f sha=abc",
+            "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc -F force=true",
+            "gh api -X DELETE repos/o/r/git/refs/heads/stable",
+            "gh api -X PUT repos/o/r/branches/main/protection --input p.json",
+            "gh api -X POST repos/o/r/branches/main/rename -f new_name=x",
+            "gh api -X PUT https://api.github.com/repos/o/r/merges",
+            "gh api -X PUT 'https://x.example.com/https://y/repos/o/r/pulls/1/merge'",
+        ],
+    )
+    def test_branch_writes_ask(self, guard, gh_base, command):
+        gh_base("develop")
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh api repos/o/r/git/refs -f ref=refs/heads/feat/x -f sha=abc",
+            "gh api repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc",
+            "gh api -X PATCH repos/o/r/git/refs/heads/feat/x -f sha=abc",
+            "gh api -X POST repos/o/r/branches/feat/x/rename -f new_name=y",
+            "gh api repos/o/r/issues/5/comments -f body='ready to merge'",
+            "gh api repos/o/r/issues/5/labels -f 'labels[]=bug'",
+            "gh api repos/o/r/statuses/abc -f state=success",
+            "gh api -X PATCH repos/o/r/pulls/5 -f body='merge after review'",
+        ],
+    )
+    def test_other_literal_writes_allowed_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://api.github.com/repos/o/r/pulls/1/merge",
+            "/api/v3/repos/o/r/pulls/1/merge/",
+            "'repos/o/r/pulls/1/merge?x=1'",
+        ],
+    )
+    def test_merge_endpoint_spellings_resolve(self, guard, gh_base, endpoint):
+        calls = gh_base("main")
+        _asks_then_denies(guard, f"gh api -X PUT {endpoint}")
+        assert len(calls) == 1
+
+
+class TestPullRequestEarlierCommands:
+    """The lookup sees the state before the line runs: earlier changes ask."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "GH_REPO=x/y; gh pr merge 1",
+            "export GH_REPO=x/y && gh pr merge 1",
+            "export PATH=/tmp/evil:$PATH; gh pr merge 1",
+            "declare -x GH_HOST=evil.example.com; gh pr merge 1",
+            "unset GH_REPO; gh pr merge 1",
+            "readonly HOME=/tmp; gh pr merge 1",
+            "typeset GIT_DIR=/tmp/g; gh pr merge 1",
+            "XDG_CONFIG_HOME=/tmp/c; gh pr merge 1",
+            "source env.sh && gh pr merge 1",
+            ". ./env.sh && gh pr merge 1",
+            "eval x=1; gh pr merge 1",
+            "gh repo set-default x/y && gh pr merge 1",
+            "gh auth switch && gh pr merge 1",
+            "gh auth login --with-token < t && gh pr merge 1",
+            "gh config set git_protocol ssh && gh pr merge 1",
+            "git checkout feat/x && gh pr merge",
+            "git switch feat/x && gh pr merge feat/y",
+            "git worktree add ../w feat/x && gh pr merge",
+            "GH_REPO=x/y; gh pr create --fill",
+        ],
+    )
+    def test_earlier_change_asks_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, command)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git checkout feat/x && gh pr merge 5",
+            "git switch feat/x && gh pr merge https://github.com/o/r/pull/5",
+            "gh pr merge 5 && export GH_REPO=x/y",
+            "FOO=1; gh pr merge 5",
+        ],
+    )
+    def test_unaffected_lookups_still_run(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("assignment", ["GH_DEBUG=1", "GITHUB_API_URL=x", "GIT_SSH=x"])
+    def test_inline_sensitive_env_skips_the_lookup(self, guard, gh_base, assignment):
+        calls = gh_base("develop")
+        _asks_then_denies(guard, f"{assignment} gh pr merge 1")
+        assert calls == []
+
+
+class TestPullRequestBackstop:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "timeout 5 gh pr merge 1",
+            "nice gh pr merge 1",
+            "echo 1 | xargs gh pr merge",
+            "exec gh pr merge 1",
+            "stdbuf -oL gh pr merge 1",
+            "watch gh pr merge 1",
+            "! gh pr merge 1",
+            "{ gh pr merge 1; }",
+            "if true; then gh pr merge 1; fi",
+            "if gh pr merge 1; then echo ok; fi",
+            "for p in 1 2; do gh pr merge $p; done",
+            'echo "$(gh pr merge 1)"',
+            "echo `gh pr merge 1`",
+            "x=`gh pr merge 1`",
+            "timeout 5 gh pr create --base main",
+            "timeout 5 gh pr create -B main",
+            "timeout 5 gh repo set-default o/r",
+            "xargs gh api graphql -f query=mergePullRequest",
+            'gh pr comment 1 --body "$(gh pr merge 2)"',
+            "bash -c 'timeout 5 gh pr merge 1'",
+            "gh pr merge 1 'unbalanced",
+        ],
+    )
+    def test_unjudged_gh_with_merge_like_word_asks(self, guard, gh_base, command):
+        gh_base("develop")
+        _asks_then_denies(guard, command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'gh issue create --title "merge the thing" --body "use --base main"',
+            'gh pr comment 1 --body "ready to merge"',
+            'gh pr review 1 --approve --body "merge when green, -B main"',
+            "git merge feat/x",
+            "git log --grep 'merge'",
+            'grep -rn "gh pr merge" src',
+            'git commit -m "gate gh pr merge"',
+            "echo merge --base main",
+            "timeout 5 gh pr view 1",
+            "xargs gh pr checks",
+            "which gh",
+            "command -v gh && echo merge",
+            "gh --version",
+            "gh run list --json conclusion -q '.[] | select(.x == \"merge\")'",
+        ],
+    )
+    def test_quiet_when_judged_or_not_gh(self, guard, gh_base, command, monkeypatch):
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "feat/1-x")
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
 
 
 class TestProjectConfigDiscovery:

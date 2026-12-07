@@ -666,7 +666,7 @@ def decide(call: ToolCall) -> Verdict:
             return Verdict(ASK, _GUARD_CONFIG_ASK)
         if tokens is None or segments is None or _unhandled_redirect(tokens):
             return _coarse_shell_verdict(command, cwd, protected)
-        verdict = _shell_verdict(segments, cwd, protected)
+        verdict = _shell_verdict(segments, cwd, protected, command)
         if verdict is None and expanded is not None and _is_opaque(expanded):
             # gh was already judged per segment: don't resolve a base twice.
             coarse = _coarse_shell_verdict(command, cwd, protected, check_gh=False)
@@ -973,18 +973,23 @@ def _expand_nested(
 
 
 def _gh_verdict(
-    words: list[str], cwd: Path, protected: tuple[str, ...], known_dir: bool
+    command: str,
+    segments: list[_Segment] | None,
+    cwd: Path,
+    protected: tuple[str, ...],
+    moves_dir: bool = False,
 ) -> Verdict | None:
     """Pull requests opened, retargeted or merged into a protected branch (#187)."""
     try:
-        why = pr_guard.reason(words, _strip_prefix(words), cwd, protected, known_dir)
+        words = None if segments is None else [seg.words for seg in segments]
+        why = pr_guard.command_reason(command, words, _strip_prefix, cwd, protected, moves_dir)
     except Exception:
         why = pr_guard.UNREADABLE  # never let this rule fail open
     return Verdict(ASK, why) if why else None
 
 
 def _shell_verdict(
-    segments: list[_Segment], cwd: Path, protected: tuple[str, ...]
+    segments: list[_Segment], cwd: Path, protected: tuple[str, ...], command: str = ""
 ) -> Verdict | None:
     """Rule hits for a tokenized shell command, judged per simple command."""
     segments, unparsed = _expand_nested(segments)
@@ -1016,10 +1021,9 @@ def _shell_verdict(
             verdict = _check_git(tokens, git_cwd or cwd, protected, known_dir=git_cwd is not None)
             if verdict:
                 return verdict
-    for seg in segments:
-        verdict = _gh_verdict(seg.words, cwd, protected, known_dir=not moves_dir)
-        if verdict:
-            return verdict
+    verdict = _gh_verdict(command, segments, cwd, protected, moves_dir)
+    if verdict:
+        return verdict
     for seg in segments:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
@@ -1046,7 +1050,6 @@ def _coarse_shell_verdict(
     # Descriptor plumbing (2>/dev/null, 2>&1) is never a file write.
     stripped = re.sub(r"\d*>>?\s*/dev/null|\d*>&\d+|&>\s*/dev/null", " ", command)
     writes = any(marker in stripped for marker in _WRITE_MARKERS)
-    moves_dir = bool(re.search(r"(^|[\s;&|(])(cd|pushd|popd)\s", command))
     if SESSION_AUTH_REL in command and writes:
         return Verdict(DENY, _SESSION_AUTH_DENY, always_deny=True)
     if ".maverick" in command and "config.json" in command and writes:
@@ -1057,10 +1060,11 @@ def _coarse_shell_verdict(
             verdict = _check_git(tokens, cwd, protected)
             if verdict:
                 return verdict
-        if check_gh:
-            verdict = _gh_verdict(sub.split(), cwd, protected, known_dir=not moves_dir)
-            if verdict:
-                return verdict
+    if check_gh:
+        # Unparseable: no structured gh pass, only the raw-text backstop.
+        verdict = _gh_verdict(command, None, cwd, protected)
+        if verdict:
+            return verdict
     if writes:
         for candidate in re.findall(r"[\w./\\-]+", command):
             if _is_infra_path(candidate):

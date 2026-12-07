@@ -100,17 +100,9 @@ escalate, not an obstacle to engineer around.
 - `git push origin --delete` (deletes remote branches — except during post-merge cleanup when explicitly part of the workflow)
 - `git rebase` on shared/pushed branches
 - Amending published commits
-- Merging or retargeting into a protected branch: `gh pr merge` (including `--auto`), `gh api -X PUT …/pulls/<n>/merge`, `gh pr create --base <protected>` (or without `--base` when the repository's default branch is protected), `gh pr edit --base <protected>`, `gh api -X PATCH …/pulls/<n> -f base=<protected>`, and `gh api graphql` with `mergePullRequest`, `enablePullRequestAutoMerge` or `updatePullRequest`
+- Merging, creating or retargeting a pull request into a protected branch, or writing to a protected branch through the API: `gh pr merge` (including `--auto`), `gh pr create`/`gh pr edit` with a protected base, and the equivalent `gh api` REST and GraphQL calls
 
-**Protected branches** are `scope_guards.protected_branches` in the project's `.maverick/config.json` (`main`, `master` and `stable` when unset). The guard finds that file by walking up from the working directory to the repository root (a linked worktree's own root), so a session in a subfolder uses the project's list. A merge is treated like a push: the guard resolves the pull request's base with one `gh` call and asks (denies in autonomous mode) when the base is protected. Every flag spelling gh accepts counts (`-R`/`--repo` before `pr` or between `pr` and its verb, `-Bmain`, `-B=main`). The guard asks instead of allowing when it cannot be sure:
-
-- the base cannot be resolved (no pull request found, a network error, a `$VARIABLE`);
-- a flag cannot be read, or the base or repository is given twice;
-- the working directory is hidden (`cd`, `env -C`, `sudo -D`);
-- the command sets `PATH`, `HOME`, `LD_*`, a token, `GH_CONFIG_DIR` or `GIT_DIR` inline;
-- a GraphQL query or request body comes from a file.
-
-A merge into an unprotected base, such as a story's `develop`, is not affected, and read-only `gh` use (`gh pr view`, `list`, `checks`, `diff`, `status`, `gh api` GETs) is never looked up.
+**Protected branches** are `scope_guards.protected_branches` in the project's `.maverick/config.json` (`main`, `master` and `stable` when unset). The guard finds that file by walking up from the working directory to the repository root (a linked worktree's own root), so a session in a subfolder uses the project's list. A merge is treated like a push: the guard resolves the pull request's base with one `gh` call and asks (denies in autonomous mode) when it is protected. **Anything about a pull-request merge, creation or retarget that the guard cannot read literally asks:** a `$VARIABLE`, brace or glob, an unreadable or repeated flag, a hidden working directory, an earlier command on the same line that changes the environment, repository or branch, or a `gh` behind a wrapper, shell keyword or command substitution. A merge into an unprotected base, such as a story's `develop`, is not affected, and read-only `gh` use is never looked up. `gh` aliases and extensions are not seen: do not use one to merge.
 
 **Note:** Consent in the GitHub issue is not sufficient for destructive git operations. The user must consent in the current Claude Code session because these actions affect local and remote state immediately.
 
