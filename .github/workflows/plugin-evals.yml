@@ -107,7 +107,15 @@ jobs:
             --model claude-sonnet-5-5 \
             --judge-model claude-haiku-4-5 \
             --no-publish \
+            --keep-temp \
             --max-cost-usd 5
+
+      # --keep-temp leaves each run's trace on the runner. Print failed runs'
+      # transcripts to the job log only (GitHub masks secrets there); the
+      # traces are never uploaded with the artifact.
+      - name: Print failed runs' transcripts
+        if: always() && steps.key.outputs.present == 'true'
+        run: python3 -I evals/print_traces.py evals/results/ci/result.json || true
 
       # A run that stops at its case's max_turns is a budget problem, not a
       # behaviour failure: flag runs within one turn of the cap. Reads only
