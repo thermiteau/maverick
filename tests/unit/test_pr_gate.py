@@ -735,7 +735,23 @@ class TestAuthPathsAlwaysCli:
         monkeypatch.setattr(pr_gate, "pr_changed_files", boom)
         args = argparse.Namespace(repo="o/r", pr="1", security_verdict=None, json=True)
         assert coord_cli._pr_auth_scan(args) == 2
-        assert json.loads(capsys.readouterr().out) == {"status": "error", "error": "HTTP 500"}
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {"status": "error", "error": "HTTP 500"}
+        assert "auth-scan error: HTTP 500" in captured.err
+
+    def test_json_keys_sorted(self, monkeypatch, tmp_path, capsys):
+        assert self._run(monkeypatch, tmp_path, ["README.md"], {}, as_json=True) == 0
+        keys = list(json.loads(capsys.readouterr().out))
+        assert keys == sorted(keys)
+
+    def test_json_advisory_pass_is_clean_with_advisory_list(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_scan": "advisory", "auth_paths_always": ["src/vault/**"]}
+        files = ["src/vault/keys.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base, as_json=True, verdict="PASS") == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["status"] == "clean" and data["gated"] == []
+        assert data["advisory"] == ["src/vault/keys.ts"]
+        assert list(data["held"]) == ["src/vault/keys.ts"]
 
     def test_read_from_base_branch_not_pr_head(self, monkeypatch, tmp_path, capsys):
         """A PR that removes the key is still judged with it; its config edit gates."""

@@ -453,10 +453,9 @@ def _pr_auth_scan(args: argparse.Namespace) -> int:
         files = pr_gate.pr_changed_files(args.repo, args.pr)
         guards = pr_gate.pr_base_guards(args.repo, args.pr)
     except subprocess.CalledProcessError as e:
+        print(f"auth-scan error: {e.stderr or e}", file=sys.stderr)
         if as_json:
-            print(json.dumps({"status": "error", "error": str(e.stderr or e).strip()}))
-        else:
-            print(f"auth-scan error: {e.stderr or e}", file=sys.stderr)
+            _json_print({"status": "error", "error": str(e.stderr or e).strip()})
         return 2
     try:
         diff = pr_gate.pr_diff(args.repo, args.pr)
@@ -473,21 +472,18 @@ def _pr_auth_scan(args: argparse.Namespace) -> int:
         p in pr_gate.GATED_FILES for p in map(pr_gate.normalize_path, gated)
     )
     if as_json:
-        print(
-            json.dumps(
-                {
-                    "status": "gated" if gated else "clean",
-                    "files_scanned": len(files),
-                    "gated": gated,
-                    "advisory": result.auth_hits if advisory else [],
-                    "held": result.held,
-                    "cleared": result.cleared,
-                    "excluded": result.excluded,
-                    "warnings": result.warnings,
-                    "guard_config_changed": config_changed,
-                },
-                indent=2,
-            )
+        _json_print(
+            {
+                "status": "gated" if gated else "clean",
+                "files_scanned": len(files),
+                "gated": gated,
+                "advisory": result.auth_hits if advisory else [],
+                "held": result.held,
+                "cleared": result.cleared,
+                "excluded": result.excluded,
+                "warnings": result.warnings,
+                "guard_config_changed": config_changed,
+            }
         )
         return 3 if gated else 0
     for warning in result.warnings:

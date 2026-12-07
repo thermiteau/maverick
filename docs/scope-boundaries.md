@@ -153,6 +153,27 @@ config, and the change to `.maverick/config.json` holds the PR for a human.
 }
 ```
 
+`maverick pr auth-scan --json` prints the result as one JSON object with
+sorted keys, and exits with the same codes as the text output (0 clean,
+3 gated, 2 error):
+
+| Key | Value |
+| --- | --- |
+| `status` | `"clean"`, `"gated"` or `"error"`. |
+| `files_scanned` | Number of changed files the scan read. |
+| `gated` | Paths that hold the PR for a human: CI workflow definitions and `.maverick/config.json`, plus auth hits unless advisory mode cleared them. |
+| `advisory` | Auth hits reported without gating (`auth_scan: "advisory"` with `--security-verdict PASS`); otherwise `[]`. |
+| `held` | Path → `scope_guards.auth_paths_always: <glob>` for each file held by that key. |
+| `cleared` | Path → reason for built-in clearances (`test file`, `comment or whitespace changes only`). |
+| `excluded` | Path → `scope_guards.<key>: <glob>` for each file a project glob excluded. |
+| `warnings` | Config warnings and notes from the base branch's `scope_guards`, one string each. |
+| `guard_config_changed` | `true` when the PR changes `.maverick/config.json`. |
+
+With advisory mode and a security PASS, `status` is `"clean"` while
+`advisory` lists the auth hits (held files included). A scan error prints
+`{"status": "error", "error": "<message>"}` on stdout, and the
+`auth-scan error: …` line on stderr as in text mode.
+
 On top of that mechanical floor, the skill layer still matters:
 
 - The mav-scope-boundaries skill is loaded as a dependency of every other skill
