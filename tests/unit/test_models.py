@@ -91,6 +91,19 @@ class TestAgentConfig:
         assert a.claude.isolation == "worktree"
 
 
+class TestAgentWritablePaths:
+    def test_requires_read_only(self):
+        """#191: writable_paths narrows a read-only agent; on a writer it is a no-op."""
+        with pytest.raises(ValueError, match="writable_paths"):
+            AgentConfig(name="agent-w", description="d", writable_paths=[".maverick/tmp/*"])
+
+    def test_accepted_on_read_only(self):
+        a = AgentConfig(
+            name="agent-p", description="d", read_only=True, writable_paths=[".maverick/tmp/*"]
+        )
+        assert a.writable_paths == [".maverick/tmp/*"]
+
+
 class TestClaudeAgentOptionsValidation:
     """#186: malformed limits fail the build instead of being ignored at runtime."""
 

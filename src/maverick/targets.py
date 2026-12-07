@@ -118,7 +118,14 @@ def claude_agent_frontmatter(agent: AgentConfig, description: str) -> dict[str, 
         data["memory"] = opts.memory
     if opts.tools:
         data["tools"] = ", ".join(opts.tools)
-    disallowed = list(CLAUDE_EDIT_TOOLS) if agent.read_only else []
+    disallowed = []
+    if agent.read_only:
+        # writable_paths keeps Write for any path: disallowedTools cannot
+        # path-scope it, so only the prompt confines it (#206). Edit and
+        # NotebookEdit stay denied.
+        disallowed = [
+            t for t in CLAUDE_EDIT_TOOLS if not (agent.writable_paths and t == "Write")
+        ]
     disallowed += [t for t in opts.disallowed_tools if t not in disallowed]
     if disallowed:
         data["disallowedTools"] = ", ".join(disallowed)
@@ -199,15 +206,19 @@ def kiro_agent_frontmatter(agent: AgentConfig, description: str) -> dict[str, An
       listed.
     - ``read_only`` drops the write tools and denies ``fs_write``, so the
       agent can still read and run commands (git diff, tests) but not edit.
+      ``writable_paths`` keeps the write tool and exempts those globs from
+      the deny (Kiro's ``exclude``: "allow everything except X").
     - Claude-only options (model aliases, colours) are not rendered: Kiro
       model ids differ, and an unknown model only produces a warning.
     """
-    tools = ["read", "shell", "web"] if agent.read_only else ["read", "write", "shell", "web"]
+    writes = not agent.read_only or bool(agent.writable_paths)
+    tools = ["read", "write", "shell", "web"] if writes else ["read", "shell", "web"]
     data: dict[str, Any] = {"name": agent.name, "description": description, "tools": tools}
     if agent.read_only:
-        data["permissions"] = {
-            "rules": [{"capability": "fs_write", "effect": "deny"}]
-        }
+        rule: dict[str, Any] = {"capability": "fs_write", "effect": "deny"}
+        if agent.writable_paths:
+            rule["exclude"] = list(agent.writable_paths)
+        data["permissions"] = {"rules": [rule]}
     # Project steering (including do-upskill's convention pointers): custom
     # agents don't load it unless listed. Workspace-relative.
     resources = [f"file://{KIRO_STEERING_DIR}/**/*.md"]

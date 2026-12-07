@@ -459,8 +459,12 @@ def _pr_auth_scan(args: argparse.Namespace) -> int:
     except (subprocess.CalledProcessError, ValueError):
         diff = None  # no comment-only clearing; the scan stays conservative
     result = pr_gate.scan(files, diff=diff, guards=guards)
+    for warning in result.warnings:
+        print(f"config warning (base branch): {warning}")
     for path, why in result.cleared.items():
         print(f"cleared ({why}): {path}")
+    for path, why in result.excluded.items():
+        print(f"excluded by project config ({why}): {path}")
     advisory = (
         result.auth_hits
         and pr_gate.auth_scan_advisory(guards=guards)
@@ -478,6 +482,11 @@ def _pr_auth_scan(args: argparse.Namespace) -> int:
         print("gated paths touched — do not auto-merge; eject to needs-human:")
         for path in gated:
             print(f"  {path}")
+        if any(p in pr_gate.GATED_FILES for p in map(pr_gate.normalize_path, gated)):
+            print(
+                "this PR changes the guard config: the scan used the base "
+                "branch's scope_guards, and a human must review the change"
+            )
         return 3
     print(f"clean ({len(files)} file(s) scanned)")
     return 0
@@ -1130,7 +1139,10 @@ def build_subparsers(subparsers: argparse._SubParsersAction) -> None:
             "touched (eject to needs-human instead of auto-merging), 2 = error. "
             "Test files and comment-only changes are cleared. Tune with "
             ".maverick/config.json -> scope_guards.auth_paths (extra tokens), "
-            "auth_paths_exclude (tokens to drop) and auth_scan ('advisory')."
+            "auth_paths_exclude (tokens to drop), test_paths (extra test "
+            "globs), auth_paths_exclude_paths (globs to drop; each exclusion "
+            "is listed) and auth_scan ('advisory'), read from the PR's base "
+            "branch."
         ),
     )
     p.add_argument("repo")

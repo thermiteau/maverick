@@ -430,7 +430,7 @@ class TestCheckoutRepository:
         with pytest.raises(authorize_batch.BatchRequestError):
             authorize_batch.validate_repo(repo)
 
-    @pytest.mark.parametrize("repo", ["o/r", "Owner-1/name.js", "a_b/c-d.e", "acme/.github", "o/.r"])
+    @pytest.mark.parametrize("repo", ["o/r", "Owner-1/name.js", "a_b/c-d.e", "acme/.github", "o/.r", "o/..x", "o/..."])
     def test_ordinary_repo_names_pass(self, repo):
         authorize_batch.validate_repo(repo)
 

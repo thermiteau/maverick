@@ -747,8 +747,13 @@ the auto-merge path as written.
    uv run maverick pr auth-scan <repo> <pr-num> --security-verdict <PASS|FINDINGS|BLOCKING>
    ```
    Pass the verdict Phase 7 recorded for this diff, exactly as the
-   marker gave it. Test files and comment-only changes are cleared by
-   the scan itself. Only a project that set `scope_guards.auth_scan:
+   marker gave it. Test files (including `__e2e__/` directories, and
+   `e2e/` outside a source tree) and comment-only changes are cleared by the scan itself,
+   and files matching the base branch's `scope_guards.test_paths` or
+   `scope_guards.auth_paths_exclude_paths` globs are listed as "excluded
+   by project config". Never add those globs in the same PR to get past
+   the scan: the scan ignores them until merged, and the config change
+   itself gates. Only a project that set `scope_guards.auth_scan:
    "advisory"` treats auth-path hits as advisory, and then only with
    `PASS`; CI workflow definitions always gate.
    - Exit 0: clean — proceed.
