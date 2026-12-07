@@ -3,6 +3,7 @@ name: agent-code-reviewer
 description: Autonomous code reviewer that performs two-stage review — spec compliance first, then code quality (correctness, test coverage, maintainability). Security is out of scope; the independent agent-security-reviewer handles that as a mandatory pre-PR gate. Dispatched after completing implementation steps or before creating PRs.
 model: opus
 color: yellow
+maxTurns: 60
 disallowedTools: Edit, Write, NotebookEdit
 skills:
 - mav-bp-code-review

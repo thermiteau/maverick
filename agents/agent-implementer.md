@@ -2,6 +2,7 @@
 name: agent-implementer
 description: 'Implements one task, or one fix, of a story in its worktree: runs do-code, verifies locally, commits and pushes, then returns a short structured summary. Dispatched by do-issue-solo once per task so that source files, test output and fix iterations never enter the story agent''s context window.'
 color: green
+maxTurns: 160
 skills:
 - mav-local-verification
 - mav-scope-boundaries

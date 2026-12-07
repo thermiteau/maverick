@@ -3,6 +3,8 @@ name: agent-tech-docs-writer
 description: Autonomous technical documentation writer. Dispatched when documentation needs to be created or updated — architecture, services, data flows, design decisions, or technology choices. Produces professional markdown with Mermaid diagrams.
 model: sonnet
 color: blue
+maxTurns: 80
+effort: medium
 skills:
 - do-docs
 - do-tech-docs

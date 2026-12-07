@@ -1,5 +1,7 @@
 """Tests for maverick.models — dataclass defaults and structure."""
 
+import pytest
+
 from maverick.models import (
     AgentConfig,
     ClaudeAgentOptions,
@@ -65,6 +67,8 @@ class TestAgentConfig:
         assert a.claude.max_turns is None
         assert a.claude.background is False
         assert a.claude.isolation is None
+        assert a.claude.effort is None
+        assert a.claude.omit_claude_md is False
 
     def test_full_config(self):
         a = AgentConfig(
@@ -85,6 +89,24 @@ class TestAgentConfig:
         assert a.claude.max_turns == 10
         assert a.claude.background is True
         assert a.claude.isolation == "worktree"
+
+
+class TestClaudeAgentOptionsValidation:
+    """#186: malformed limits fail the build instead of being ignored at runtime."""
+
+    @pytest.mark.parametrize("bad", [0, -5, 2.5, "60", True])
+    def test_rejects_max_turns_that_is_not_a_positive_int(self, bad):
+        with pytest.raises(ValueError, match="max_turns"):
+            ClaudeAgentOptions(max_turns=bad)
+
+    @pytest.mark.parametrize("bad", ["extreme", "LOW", ""])
+    def test_rejects_unknown_effort(self, bad):
+        with pytest.raises(ValueError, match="effort"):
+            ClaudeAgentOptions(effort=bad)
+
+    def test_accepts_valid_limits(self):
+        opts = ClaudeAgentOptions(max_turns=1, effort="xhigh")
+        assert (opts.max_turns, opts.effort) == (1, "xhigh")
 
 
 class TestTopicConfig:

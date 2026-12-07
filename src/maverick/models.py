@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+#: Effort levels Claude Code accepts, in frontmatter and per dispatch.
+AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
 
 @dataclass
 class ClaudeSkillOptions:
@@ -63,13 +66,38 @@ class ClaudeAgentOptions:
     permission_mode: (
         Literal["default", "acceptEdits", "dontAsk", "bypassPermissions", "plan"] | None
     ) = None
+    # Cap on agentic turns. At the cap Claude Code returns the agent's
+    # output marked partial, and callers treat that marking as failure
+    # (do-issue-solo, "Turn caps"). Set from observed dispatches (#186),
+    # never per project: plugin frontmatter is static.
     max_turns: int | None = None
+    # Reasoning effort while the agent runs. A dispatch's own ``effort``
+    # parameter overrides it, which is how a project's ``agent_effort``
+    # map applies (``maverick agent-effort``).
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    # Start without the user/project/local CLAUDE.md files. Only for an
+    # agent whose dispatch prompt carries everything it needs.
+    omit_claude_md: bool = False
     mcp_servers: dict[str, Any] | None = None
     hooks: dict[str, Any] | None = None
     memory: Literal["user", "project", "local"] | None = None
     background: bool = False
     isolation: Literal["worktree"] | None = None
     color: str | None = None
+
+    def __post_init__(self) -> None:
+        # Claude Code silently ignores a malformed value, so an agent would
+        # ship uncapped or at the session's effort without anyone noticing.
+        if self.max_turns is not None and (
+            isinstance(self.max_turns, bool)
+            or not isinstance(self.max_turns, int)
+            or self.max_turns < 1
+        ):
+            raise ValueError(f"max_turns must be a positive integer, got {self.max_turns!r}")
+        if self.effort is not None and self.effort not in AGENT_EFFORT_LEVELS:
+            raise ValueError(
+                f"effort must be one of {', '.join(AGENT_EFFORT_LEVELS)}, got {self.effort!r}"
+            )
 
 
 @dataclass
