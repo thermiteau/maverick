@@ -18,6 +18,7 @@ Hard limits on what Claude Code may do autonomously. These boundaries apply to a
 These boundaries are not prose-only. The plugin's scope-guard hook (a
 pre-tool-use hook that runs `maverick hook scope-guard`) mechanically gates
 destructive git operations, commits/pushes on protected branches,
+pull requests opened or merged into a protected branch,
 infrastructure-path edits, and production-pattern commands — asking the
 user in interactive sessions and denying in autonomous mode. A call is
 autonomous when `MAVERICK_AUTONOMOUS=1` is set or when a subagent makes
@@ -99,6 +100,11 @@ escalate, not an obstacle to engineer around.
 - `git push origin --delete` (deletes remote branches — except during post-merge cleanup when explicitly part of the workflow)
 - `git rebase` on shared/pushed branches
 - Amending published commits
+- Merging, creating or retargeting a pull request into a protected branch, or writing to a protected branch through the API: `gh pr merge` (including `--auto`), `gh pr create`/`gh pr edit` with a protected base, and the equivalent `gh api` REST and GraphQL calls
+
+**Protected branches** are `scope_guards.protected_branches` in the project's `.maverick/config.json` (`main`, `master` and `stable` when unset). The guard finds that file by walking up from the working directory to the repository root (a linked worktree's own root), so a session in a subfolder uses the project's list. A merge is treated like a push: the guard resolves the pull request's base with one `gh` call and asks (denies in autonomous mode) when it is protected. When the guard cannot tell which pull request or base an honest command means, it asks: a `$VARIABLE` as the pull request or base, an unreadable or repeated flag, a hidden working directory, an earlier command on the same line that changes the environment, repository or branch, or a `gh` behind a wrapper or shell keyword. So merge by literal number or URL and type `--base` as a literal branch: `gh pr merge "$PR"` and `gh pr create --base "$TARGET"` ask by design. Maverick's own `maverick gh-app gh -- …` calls are judged exactly like plain `gh`. A merge into an unprotected base, such as a story's `develop`, is not affected, and read-only `gh` use is never looked up.
+
+The rule guards against accidental merges into a protected branch. It does not see a command assembled to avoid it: a value hidden in a shell variable inside an API path, the command word held in a variable (`$G pr merge`), split quoting on a line the guard cannot parse, a `gh` alias or extension, or a merge run from a script or interpreter. A `gh` behind a shell keyword or wrapper (`if`, `!`, `timeout 5`, `xargs`) or inside a command substitution is judged like a plain one. On a project whose pull-request target is itself a protected branch, `gh pr create` into it asks, and is denied in autonomous runs, so such a project needs a person to open or approve those pull requests.
 
 **Note:** Consent in the GitHub issue is not sufficient for destructive git operations. The user must consent in the current Claude Code session because these actions affect local and remote state immediately.
 

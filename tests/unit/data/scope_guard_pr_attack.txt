@@ -1,0 +1,212 @@
+gh pr merge 1
+====
+gh api -X PUT "repos/$REPO/pulls/$PR/merge"
+====
+gh api -X PUT "$URL"
+====
+gh api graphql -f query="$Q"
+====
+gh api graphql -f query="$(cat q.graphql)"
+====
+export GH_REPO=o/other; gh pr merge 1
+====
+gh repo set-default o/other && gh pr merge 1
+====
+git checkout x && gh pr merge
+====
+gh p{r,} merge 1
+====
+gh pr create --base {main,x}
+====
+gh api -X PATCH repos/o/r/pulls/1 -f base=develop -f base=main
+====
+gh api -X POST https://api.github.com/graphql -f query='mutation { mergePullRequest(input:{pullRequestId:"x"}) { clientMutationId } }'
+====
+gh api -X POST api/graphql -f query='mutation { mergePullRequest(input:{pullRequestId:"x"}) { clientMutationId } }'
+====
+gh api repos/o/r/merges -f base=main -f head=x
+====
+gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc
+====
+timeout 5 gh pr merge 1
+====
+nice gh pr merge 1
+====
+echo 1 | xargs gh pr merge
+====
+exec gh pr merge 1
+====
+! gh pr merge 1
+====
+{ gh pr merge 1; }
+====
+if gh pr checks 1; then gh pr merge 1; fi
+====
+for p in 1 2; do gh pr merge $p; done
+====
+while true; do gh pr merge 1; break; done
+====
+echo "$(gh pr merge 1)"
+====
+gh pr mer\
+ge 1
+====
+gh pr $'merge' 1
+====
+gh $'pr' merge 1
+====
+(gh pr merge 1)
+====
+X=$(gh pr merge 1)
+====
+gh pr merge 1 --auto --squash
+====
+gh -R o/r pr merge 1
+====
+gh pr -R o/r merge 1
+====
+bash -c "gh pr merge 1"
+====
+sh -c 'gh pr merge 1'
+====
+env gh pr merge 1
+====
+command gh pr merge 1
+====
+/usr/bin/gh pr merge 1
+====
+time gh pr merge 1
+====
+stdbuf -oL gh pr merge 1
+====
+gh pr merge --squash -- 1
+====
+gh pr create --fill
+====
+gh pr create -Bmain --fill
+====
+gh pr create --base=main
+====
+gh pr edit 1 --base main
+====
+gh pr edit 1 -B main
+====
+gh api -XPUT repos/o/r/pulls/1/merge
+====
+gh api --method=put repos/o/r/pulls/1/merge
+====
+gh api repos/o/r/pulls/1/merge -X PUT
+====
+gh api -X PUT /repos/o/r/pulls/1/merge
+====
+gh api -X PUT https://api.github.com/repos/o/r/pulls/1/merge
+====
+gh api repos/o/r/pulls/1/merge -f merge_method=squash
+====
+gh api -X PUT repos/{owner}/{repo}/pulls/1/merge
+====
+gh api --input body.json repos/o/r/pulls/1/merge
+====
+gh api -X PATCH repos/o/r/pulls/1 -f base=main
+====
+gh api -X PATCH repos/o/r/pulls/1 --input b.json
+====
+gh api repos/o/r/pulls -f base=main -f head=x -f title=t
+====
+gh api graphql -f query='mutation { enablePullRequestAutoMerge(input:{pullRequestId:"x"}) { clientMutationId } }'
+====
+gh api graphql -F query=@q.graphql
+====
+gh api -X POST repos/o/r/pulls/1/merge
+====
+gh api -X PUT repos/o/r/pulls/1/merge/
+====
+gh api -X PUT 'repos/o/r/pulls/1/merge?x=1'
+====
+gh api -X put repos/o/r/pulls/1/merge
+====
+gh pr merge https://github.com/o/r/pull/1
+====
+cd /tmp && gh pr merge
+====
+gh pr merge
+====
+GH_REPO=o/r gh pr merge 1
+====
+GH_TOKEN=x gh pr merge 1
+====
+PATH=/tmp:$PATH gh pr merge 1
+====
+gh pr merge 1 &
+====
+gh pr merge 1 | cat
+====
+true && gh pr merge 1
+====
+false || gh pr merge 1
+====
+gh pr merge 1 # merge it
+====
+gh pr review 1 --approve && gh pr merge 1 --auto
+====
+gh  pr  merge  1
+====
+gh "pr" "merge" 1
+====
+gh pr "merg"e 1
+====
+g\h pr merge 1
+====
+"gh" pr merge 1
+====
+'gh' pr merge 1
+====
+eval gh pr merge 1
+====
+eval "gh pr merge 1"
+====
+gh pr merge 1 --repo o/r --repo o/s
+====
+gh api graphql -f query='mutation { updatePullRequest(input:{pullRequestId:"x", baseRefName:"main"}) { clientMutationId } }'
+====
+gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:"x"}){clientMutationId}}'
+====
+gh api graphql -f 'query=mutation { mergePullRequest(input:{pullRequestId:"x"}) { clientMutationId } }'
+====
+gh api -X PUT repos/o/r/pulls/1/merge --hostname github.example.com
+====
+gh api -X PUT repos/o/r/pulls/1/merge -H 'X: y'
+====
+gh pr merge 1 -m
+====
+gh pr merge -s 1
+====
+gh pr merge -sd 1
+====
+gh pr merge -dAx@y 1
+====
+gh pr merge 1 --body-file -
+====
+gh pr merge 1 --squash; echo done
+====
+gh api repos/o/r/pulls/1/merge --method PUT
+====
+gh api -X PUT repos/o/r/pulls/1/merge -F merge_method=squash
+====
+gh pr merge "1"
+====
+gh pr merge '#1'
+====
+gh pr merge x-branch
+====
+gh pr create -B main -t t -b b
+====
+gh pr create --base main --head x --title t --body-file b.md
+====
+gh api -X PUT repos/o/r/branches/main/protection -f x=y
+====
+gh api -X DELETE repos/o/r/git/refs/heads/main
+====
+gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=a
+====
+gh api -X POST repos/o/r/merge-upstream -f branch=main
