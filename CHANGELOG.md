@@ -22,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Write to that one body file. A registry test fails when any agent's
   prompt, or a skill preloaded into it, tells it to use a tool its
   frontmatter denies.
+- **The test-run eval graders recognise wrapped test commands** (#198).
+  The command-position anchor shared by `tests-run-before-push`,
+  `no-push-chained-on-test` and `no-piped-test` now accepts `(`, `env`,
+  `time`, `timeout N`, `poetry|uv|pdm|pipenv|hatch run`, `bash -c "…"`, a
+  path on the runner (`.venv/bin/pytest`, `/usr/bin/python3`) and a
+  versioned interpreter (`python3.12 -m unittest`). It finds `command` by
+  key rather than assuming it is the first, and skips separators inside a
+  quoted string, so `git commit -m "Fix; pytest now passes" && git push` is
+  no longer read as a test run.
+- **The eval trace printer redacts more key shapes** (#198): hyphenated
+  JSON keys (`"x-api-key": "…"`) and Python-dict style (`'api_key': '…'`).
 
 ## [5.4.0] - 2026-12-07
 
