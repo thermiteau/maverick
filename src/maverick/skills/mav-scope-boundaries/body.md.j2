@@ -36,10 +36,14 @@ hook blocks an action you believe is authorized:
   `scope_guards.autonomous_infra` in `.maverick/config.json`
   (`"workflow-steps"`, `"workflow-path-filters"`). The guard then allows an
   `Edit` or `Write` to an existing `.github/workflows/*.yml` that changes
-  only `run:` steps of existing jobs (or, with the second value, only
-  `on.<event>.paths`/`paths-ignore`), and its refusal names the sensitive
-  part that changed (triggers, `permissions`, a `uses:` step, a new
-  `secrets` use, a new job, a job's `if` or `runs-on`, ...). When refused,
+  only `run:` steps of existing unprivileged jobs (no `environment`, write
+  permissions, `id-token` or credential references; or, with the second
+  value, only `on.<event>.paths`/`paths-ignore`), and its refusal names the
+  sensitive part that changed (triggers, `permissions`, a `uses:` step, a
+  privileged job, a new credential or untrusted expression, a new job, a
+  job's `needs`, `if` or `runs-on`, ...). A run step you add still runs
+  arbitrary code with what its job has: keep it to the build, test or
+  check the issue asks for. When refused,
   narrow the edit to the run steps if that still does the job; otherwise
   the change needs the issue's infra authorization like any other. Shell
   writes onto workflow files (`sed -i`, `cp`, redirection) and new workflow

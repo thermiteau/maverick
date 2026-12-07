@@ -9,22 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`scope_guards.autonomous_infra` lets the scope guard allow safe workflow
-  edits without an infra grant** (#169). Opt-in, absent by default (today's
-  behaviour). With `"workflow-steps"`, an `Edit` or `Write` to an existing
-  `.github/workflows/*.yml` file is allowed when the parsed YAML before and
-  after differs only in `run:` steps of existing jobs and a job's `name`,
-  `needs`, `timeout-minutes` or `continue-on-error`; with
-  `"workflow-path-filters"`, changes confined to `on.<event>.paths` and
-  `paths-ignore` are allowed. Triggers, `permissions`, `env`, a job's `if`,
-  `runs-on`, `environment` and the like, any `uses:` step, jobs added or
-  removed, new `secrets`/`github.token` uses and new `github.event`
-  expressions in run scripts still ask, and the refusal names the part that
-  changed. Fails closed on new files, unparseable YAML, anchors, tags,
-  duplicate keys, files over 256 KiB and edits the tool would not apply.
-  Shell writes and deletes of workflow files, other infrastructure paths and
-  the PR auth-scan's gate on `.github/workflows/` are unchanged. Unknown
-  values are ignored with a warning. See `docs/scope-boundaries.md`.
+- **`scope_guards.autonomous_infra` lets the scope guard allow workflow
+  step edits in unprivileged jobs without an infra grant** (#169). Opt-in,
+  absent by default (today's behaviour). With `"workflow-steps"`, an `Edit`
+  or `Write` to an existing `.github/workflows/*.yml` file of the session's
+  own repository is allowed when the parsed YAML before and after differs
+  only in `run:` steps, `name`, `timeout-minutes` or `continue-on-error` of
+  existing jobs that are not privileged (no `environment`, reusable-workflow
+  call, write or `id-token` permissions, own or inherited, or credential
+  reference); with `"workflow-path-filters"`, changes confined to
+  `on.<event>.paths` and `paths-ignore` are allowed. Triggers, every other
+  top-level or job key (`needs` included), any `uses:` step, jobs added or
+  removed, a change to which steps reference which credentials, and any new
+  `${{ }}` expression outside a short list of harmless contexts still ask,
+  and the refusal names the part that changed. Fails closed on new files,
+  unparseable YAML, anchors, tags, duplicate keys, nesting over 64, files
+  over 256 KiB, analyses over three seconds and edits the tool would not
+  apply. A new run step still runs arbitrary code with what its job has;
+  the PR auth-scan's gate on `.github/workflows/` is unchanged and remains
+  the real control, and shell writes, deletes and other infrastructure paths
+  still ask. `maverick init` stops adding its `Edit`/`Write(.github/workflows/**)`
+  deny rules while the setting is on (it never removes existing ones), and
+  adds them again when it is turned off. Unknown values are ignored with a
+  warning. See `docs/scope-boundaries.md`.
 - **`scope_guards.auth_paths_always` forces a path into the auth scan**
   (#207). A list of globs, with the same syntax and validation as
   `test_paths` and read from the PR's base branch like the other keys: a

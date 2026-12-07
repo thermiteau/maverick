@@ -166,7 +166,7 @@ def main(args: Namespace) -> None:
         print("Would write .maverick/config.json:")
         print(json.dumps(config, indent=2))
         if "claude" in runtimes:
-            missing = _missing_permission_denies(Path("."))
+            missing = _missing_permission_denies(Path("."), config.get("scope_guards"))
             if missing:
                 print("Would add permission deny rules to .claude/settings.json:")
                 for rule in missing:
@@ -181,7 +181,7 @@ def main(args: Namespace) -> None:
     print("Detected modules:", ", ".join(modules) if modules else "(none)")
     print(f"Wrote {config_path}")
     if "claude" in runtimes:
-        write_permission_denies(Path("."))
+        write_permission_denies(Path("."), config.get("scope_guards"))
     if "kiro" in runtimes:
         write_kiro_hooks(Path("."))
     elif (Path(".") / ".kiro").is_dir():
@@ -201,8 +201,21 @@ PERMISSION_DENY_RULES = (
     "Write(.github/workflows/**)",
 )
 
+#: Left out while ``scope_guards.autonomous_infra`` is on (#169): a deny rule
+#: applies before any hook, so it would block every edit the setting allows.
+#: Existing rules are never removed; turning the setting off restores them.
+WORKFLOW_DENY_RULES = frozenset({"Edit(.github/workflows/**)", "Write(.github/workflows/**)"})
 
-def _missing_permission_denies(project_dir: Path) -> list[str]:
+
+def _deny_rules(guards: Any) -> list[str]:
+    from maverick.runtime_hooks.workflow_edit import enabled_values
+
+    if enabled_values(guards)[0]:
+        return [r for r in PERMISSION_DENY_RULES if r not in WORKFLOW_DENY_RULES]
+    return list(PERMISSION_DENY_RULES)
+
+
+def _missing_permission_denies(project_dir: Path, guards: Any = None) -> list[str]:
     """The baseline deny rules not yet present in .claude/settings.json."""
     settings_path = project_dir / ".claude" / "settings.json"
     existing: list[str] = []
@@ -212,16 +225,18 @@ def _missing_permission_denies(project_dir: Path) -> list[str]:
             existing = list(raw.get("permissions", {}).get("deny", []))
         except (json.JSONDecodeError, AttributeError):
             return []  # unreadable settings — never risk clobbering (see writer)
-    return [r for r in PERMISSION_DENY_RULES if r not in existing]
+    return [r for r in _deny_rules(guards) if r not in existing]
 
 
-def write_permission_denies(project_dir: Path) -> bool:
+def write_permission_denies(project_dir: Path, guards: Any = None) -> bool:
     """Merge Maverick's baseline deny rules into the project's settings.json.
 
     Preserves everything already in the file and only appends missing rules.
     If the file exists but cannot be parsed, it is left untouched (a warning
     is printed) — init must never destroy a hand-edited settings file.
-    Returns True when the file was modified.
+    *guards* is the project's ``scope_guards``: with ``autonomous_infra`` on,
+    the workflow-file rules are not added. Returns True when the file was
+    modified.
     """
     settings_path = project_dir / ".claude" / "settings.json"
     settings: dict[str, Any] = {}
@@ -242,7 +257,7 @@ def write_permission_denies(project_dir: Path) -> bool:
 
     permissions = settings.setdefault("permissions", {})
     deny = permissions.setdefault("deny", [])
-    missing = [r for r in PERMISSION_DENY_RULES if r not in deny]
+    missing = [r for r in _deny_rules(guards) if r not in deny]
     if not missing:
         return False
 

@@ -272,7 +272,7 @@ class TestHealingAndInit:
         from maverick import init
 
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(init, "write_permission_denies", lambda _p: False)
+        monkeypatch.setattr(init, "write_permission_denies", lambda _p, _guards=None: False)
         args = Namespace(
             override=None, add=None, remove=None, dry_run=False, platform=None, runtime=["claude"]
         )

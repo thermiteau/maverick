@@ -88,7 +88,7 @@ protects against accidents, not a deliberate bypass. The scope guard asks before
 | `auth_paths_always` | Globs for files that are always held as auth code, whether or not the path contains an auth token. It wins over every clearing rule: the built-in test-code and comment-only clearances, `test_paths`, `auth_paths_exclude` and `auth_paths_exclude_paths`. For example `["packages/crypto/e2e/**"]` for end-to-end-encryption code the built-in `e2e/` rule would clear. Each held file is listed as `held by project config (scope_guards.auth_paths_always: <glob>)`. A held file is auth code, so `auth_scan: "advisory"` applies to it like any other. |
 | `auth_scan` | `"advisory"` reports auth-path hits without gating, but only when the independent security reviewer returned PASS on the same diff (`maverick pr auth-scan --security-verdict PASS`). CI workflow definitions always gate. |
 | `protected_branches`, `production_patterns` | As before: branches no commit or push may target, and production markers that are denied in every mode. |
-| `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing jobs and a few harmless keys; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
+| `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing unprivileged jobs (no environment, write permissions, `id-token` or credentials), which then run arbitrary code with what the job has; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
 
 The auth scan already treats as test code any code file (by extension, so
 not `.json` or `.yml`) under a `tests/`, `test/`, `__tests__/` or
@@ -181,52 +181,86 @@ With advisory mode and a security PASS, `status` is `"clean"` while
 Story agents often need a small CI change, such as a check step beside an
 existing one. With `"autonomous_infra": ["workflow-steps"]` the scope guard
 compares the workflow file before and after an `Edit` or `Write`, as parsed
-YAML, and allows the call when only these parts differ:
+YAML, and allows the call without an `infra` grant when the only changes
+are:
 
-- `run:` steps inside existing jobs: added, removed, reordered or edited
-  (`name`, `id`, `if`, `run`, `shell`, `working-directory`, `env`,
-  `continue-on-error`, `timeout-minutes`). A run step's `if` may change
-  because its script may be rewritten anyway.
-- A job's `name`, `needs`, `timeout-minutes` and `continue-on-error`, and the
-  workflow's `name` and `run-name`.
+- `run:` steps inside an existing **unprivileged** job: added, removed,
+  reordered or edited (`name`, `id`, `if`, `run`, `shell`,
+  `working-directory`, `env`, `continue-on-error`, `timeout-minutes`);
+- that job's `name`, `timeout-minutes` and `continue-on-error`;
+- the workflow's `name` and `run-name`.
+
+A job is **privileged**, and any change to it asks, when it has an
+`environment`; is a reusable-workflow call (`uses:` at job level); has, or
+inherits from the top level when it declares none, a `permissions` value
+granting any `write` scope or `write-all`; has `id-token` other than `none`
+at either level; or references a credential anywhere in the job or in the
+top-level `env` (`secrets.<NAME>`, `secrets['…']`, `github.token`,
+`github['token']`, `GITHUB_TOKEN`, `toJSON(secrets)`, `toJSON(github)`, any
+`github[…]` index). So the setting covers plain build, test and lint jobs.
 
 With `"workflow-path-filters"`, changes confined to `on.<event>.paths` and
-`on.<event>.paths-ignore` are allowed too; adding or removing an event, or
-changing `branches`, `types` or anything else under `on:`, is not. The two
-values are independent; list both to allow both.
+`on.<event>.paths-ignore` are allowed too; events whose value is unchanged
+(a `schedule:`, a bare `workflow_dispatch:`) are skipped, and adding or
+removing an event, or changing `branches`, `types` or anything else under
+`on:`, asks. The two values are independent; list both to allow both.
 
-Every other change keeps today's ask (a denial in autonomous runs), and the
-reason names the part that changed: the triggers; top-level `permissions`,
-`env`, `defaults`, `concurrency` or any other top-level key; a job's
-`permissions`, `if`, `runs-on`, `environment`, `container`, `services`,
-`env`, `strategy`, or a reusable workflow's `uses`, `with` and `secrets`;
-any `uses:` step, which must stay exactly as it was and in the same order,
-with no new one added (a new action is a new supply-chain dependency);
-adding or removing a job; a new mention of `secrets`, `github.token` or
-`GITHUB_TOKEN` in a job (counted, so a second use of an existing secret
-asks); and a new `${{ }}` expression reading `github.event` or
-`github.head_ref` inside a `run:` script (script injection).
+Every other change asks (a denial in autonomous runs), and the reason names
+the part that changed: the triggers; top-level `permissions`, `env`,
+`defaults`, `concurrency` or any other top-level key; a job's `needs`,
+`if`, `runs-on`, `permissions`, `container`, `services`, `env`, `strategy`
+or any other key; any `uses:` step, which must stay exactly as it was and
+in the same order, with no new one added (a new action is a new
+supply-chain dependency); adding or removing a job; a change to which run
+steps reference which credentials; and any `${{ }}` expression in a job
+that is not already there verbatim, unless it reads only `matrix`,
+`runner`, `env`, `steps.<id>.outputs`/`outcome`/`conclusion`,
+`needs.<job>.outputs`/`result`, `github.sha`, `ref`, `ref_name`,
+`repository`, `run_id`, `run_number`, `workspace` or `event_name`, and the
+functions `always()`, `success()`, `failure()`, `cancelled()`,
+`hashFiles()`, `contains()`, `startsWith()`, `endsWith()`, `format()` and
+`join()`. `inputs`, `vars`, `github.event` and `github.head_ref` are not on
+that list: untrusted input in a script is the classic injection.
 
 The check fails closed. It asks for a new workflow file (it introduces
-triggers and permissions by definition), a path outside the repository's
-own `.github/workflows/` (a symlink, a `..` path resolving elsewhere, a
-subdirectory, or a lookalike such as `docs/.github/workflows/`, which the
-guard still treats as infrastructure), an `old_string` that is missing or
-matches more than once without `replace_all`, YAML that does not parse or
+triggers and permissions by definition); a path outside the
+`.github/workflows/` of the repository the session's config was read from
+(a nested or other repository, a symlink, a `..` path resolving elsewhere,
+a subdirectory, or a lookalike such as `docs/.github/workflows/`, which the
+guard still treats as infrastructure); an `old_string` that is missing or
+matches more than once without `replace_all`; YAML that does not parse or
 uses anchors, aliases, merge keys, tags, duplicate keys or several
-documents, a document that is not a mapping, and a file over 256 KiB before
-or after the edit. Keys are compared as written, so the bare key `on`
-(which YAML 1.1 reads as `true`) and a quoted `"on"` are the same key.
+documents; a document that is not a mapping; bracket or collection nesting
+deeper than 64; a file over 256 KiB before or after the edit; and an
+analysis that runs past three seconds, well inside the hook's 90-second
+timeout (after which the call would go through). Keys are compared as
+written, so the bare key `on` (which YAML 1.1 reads as `true`) and a quoted
+`"on"` are the same key.
+
+**What this still allows.** In an unprivileged job an agent can add or
+rewrite `run:` steps, and those execute arbitrary code with whatever the job
+already has. The privileged-job rule cannot see: the default
+`GITHUB_TOKEN` when the workflow declares no `permissions:` block (the
+repository default may be read-write, so declare `permissions: contents:
+read` at the top of each workflow before enabling the setting); the token
+`actions/checkout` persists in the checkout; ambient credentials on
+self-hosted runners; and caches or artefacts a later privileged job
+consumes (through `needs` and an artefact download). The control that
+matters is unchanged: the PR auth-scan still holds every pull request that
+touches `.github/workflows/` for a human merge.
 
 Not covered, and still asking as before: shell writes onto workflow files
 (`sed -i`, `cp`, `tee`, redirection), deleting a workflow, every other
 infrastructure path (`Dockerfile`, `.github/dependabot.yml`,
 `.github/actions/`), `NotebookEdit`, and Kiro's write tools, which do not
-carry the edit's content to the hook. Projects set up by `maverick init`
-also carry `Edit(.github/workflows/**)` and `Write(.github/workflows/**)`
-deny rules in `.claude/settings.json`, which apply before any hook: remove
-them to use this setting. The PR auth-scan is unchanged: any PR that
-touches `.github/workflows/` still needs a human merge.
+carry the edit's content to the hook.
+
+Projects set up by `maverick init` carry `Edit(.github/workflows/**)` and
+`Write(.github/workflows/**)` deny rules in `.claude/settings.json`, which
+apply before any hook. Remove those two rules once when you turn the setting
+on: `maverick init` does not re-add them while `autonomous_infra` holds a
+known value, and restores them when the setting is turned off again. It
+never removes rules itself.
 
 ```json
 {

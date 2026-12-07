@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from maverick.runtime_hooks import scope_guard, workflow_edit
+from maverick.runtime_hooks import workflow_expressions as expr_mod
 
 from .hook_calls import claude_call
 
@@ -112,7 +113,6 @@ ALLOWED_EDITS = {
     "change timeout-minutes": ("timeout-minutes: 10", "timeout-minutes: 20"),
     "remove a run step": ("      - name: Lint\n        run: make lint\n", ""),
     "rename the workflow": ("name: CI\n", "name: Continuous integration\n"),
-    "change needs": ("needs: test", "needs: [test]"),
     "run step env without secrets": (
         "        run: make test\n",
         "        run: make test\n        env:\n          CI: 'true'\n",
@@ -232,6 +232,7 @@ SENSITIVE = {
     "github.head_ref in a run script": ("run: make lint", "run: git checkout ${{ github.head_ref }}"),
     "job added": ("  deploy:\n", "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n  deploy:\n"),
     "job removed": (CI[CI.index("  deploy:\n"):], ""),
+    "needs changed": ("needs: test", "needs: [test]"),
     "run step with an unknown key": ("        run: make lint\n", "        run: make lint\n        with: {a: b}\n"),
 }
 
@@ -250,9 +251,9 @@ class TestSensitive:
         _, reason = _judge(_write(repo, _rewrite("contents: read", "contents: write")))
         assert "`permissions`" in reason
 
-    def test_job_if_reason(self, repo):
+    def test_privileged_job_reason(self, repo):
         _, reason = _judge(_write(repo, _rewrite("if: github.ref", "if: true || github.ref")))
-        assert "`jobs.deploy.if`" in reason
+        assert "job `deploy` is privileged (environment, secrets or token)" in reason
 
     def test_on_parsed_as_true_by_yaml_1_1(self, repo):
         # PyYAML's safe_load reads the bare key `on` as True; a parse that
@@ -356,7 +357,11 @@ class TestFailClosed:
 
     def test_notebook_edit_and_missing_content(self, repo):
         call = claude_call(
-            {"tool_name": "Write", "tool_input": {"file_path": str(repo / ".github/workflows/ci.yml")}}
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(repo / ".github/workflows/ci.yml")},
+                "cwd": str(repo),
+            }
         )
         allowed, reason = _judge(call)
         assert not allowed and "content" in reason
@@ -531,3 +536,334 @@ class TestScopeGuard:
         ):
             verdict = scope_guard.resolve(scope_guard.decide(call), call, AUTONOMOUS)
             assert verdict.decision == scope_guard.ALLOW
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: credentials, privileged jobs, triggers, bounds, repository
+# ---------------------------------------------------------------------------
+
+BUILD = """\
+name: Build
+on:
+  push:
+    branches: [main]
+    paths: [src/**]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: check no secrets leak
+        run: make check
+      - run: make build
+"""
+
+
+def _workflow(repo: Path, text: str) -> None:
+    (repo / ".github/workflows/ci.yml").write_text(text)
+
+
+def _build(old: str, new: str) -> str:
+    assert old in BUILD, old
+    return BUILD.replace(old, new, 1)
+
+
+class TestCredentials:
+    @pytest.mark.parametrize(
+        "text,refs",
+        [
+            ("${{ secrets.npm_token }}", {"secrets.NPM_TOKEN"}),
+            ("${{ secrets['AWS_KEY'] }}", {"secrets.AWS_KEY"}),
+            ('${{ secrets["AWS_KEY"] }}', {"secrets.AWS_KEY"}),
+            ("${{ secrets[matrix.name] }}", {"secrets[*]"}),
+            ("${{ github.token }}", {"github.token"}),
+            ("${{ github['token'] }}", {"github.token"}),
+            ("$GITHUB_TOKEN", {"GITHUB_TOKEN"}),
+            ("${{ toJSON(secrets) }}", {"toJSON(secrets)", "secrets"}),
+            ("${{ toJSON(github) }}", {"toJSON(github)"}),
+            ("${{ github[format('{0}', 'x')] }}", {"github[*]"}),
+            ("${{ format('{0}', secrets) }}", {"secrets"}),
+            ("check no secrets leak", set()),
+            ("${{ matrix.os }}", set()),
+        ],
+    )
+    def test_extraction(self, text, refs):
+        assert expr_mod.credentials(text) == refs
+
+    @pytest.mark.parametrize(
+        "before,after,same",
+        [
+            ("NPM_TOKEN", "AWS_PROD_KEY", False),
+            ("NPM_TOKEN", "npm_token", True),
+        ],
+    )
+    def test_step_multiset_compares_names(self, before, after, same):
+        def job(name):
+            return {"steps": [{"run": "x", "env": {"T": "${{ secrets." + name + " }}"}}]}
+
+        assert (workflow_edit._step_credentials(job(before)) == workflow_edit._step_credentials(job(after))) is same
+
+    def test_moving_a_secret_between_steps_changes_the_multiset(self):
+        def job(first):
+            env = {"env": {"T": "${{ secrets.X }}"}}
+            return {"steps": [{"run": "a", **(env if first else {})}, {"run": "b --flag", **({} if first else env)}]}
+
+        assert workflow_edit._step_credentials(job(True)) == workflow_edit._step_credentials(job(False))
+        two = {"steps": [{"run": "a", "env": {"T": "${{ secrets.X }}", "U": "${{ secrets.Y }}"}}, {"run": "b"}]}
+        split = {"steps": [{"run": "a", "env": {"T": "${{ secrets.X }}"}}, {"run": "b", "env": {"U": "${{ secrets.Y }}"}}]}
+        assert workflow_edit._step_credentials(two) != workflow_edit._step_credentials(split)
+
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            ("        run: make check\n", "        run: make check ${{ secrets.PROD }}\n"),
+            ("        run: make check\n", "        run: make check\n        env:\n          T: ${{ secrets['PROD'] }}\n"),
+            ("      - run: make build\n", "      - run: make build\n        if: secrets.PROD != ''\n"),
+            ("      - run: make build\n", "      - run: echo ${{ toJSON(github) }}\n"),
+            ("      - run: make build\n", "      - run: echo ${{ github['token'] }}\n"),
+            ("      - run: make build\n", "      - run: gh pr list\n        env:\n          GITHUB_TOKEN: x\n"),
+        ],
+    )
+    def test_new_credential_asks(self, repo, old, new):
+        _workflow(repo, BUILD)
+        assert not _judge(_write(repo, _build(old, new)))[0]
+
+    @pytest.mark.parametrize(
+        "old,new,allowed",
+        [
+            ("make build", "make build OS=${{ matrix.os }}", True),
+            ("make build", "make build SHA=${{ github.sha }} REF=${{ github.ref_name }}", True),
+            ("make build", "make build ${{ hashFiles('**/x') }}", True),
+            ("make build", "make build ${{ steps.prep.outputs.dir }}", True),
+            ("make build", "make build ${{ inputs.target }}", False),
+            ("make build", "make build ${{ github.event.inputs.target }}", False),
+            ("make build", "make build ${{ github['event']['ref'] }}", False),
+            ("make build", "make build ${{ github['head_ref'] }}", False),
+            ("make build", "make build ${{ vars.TARGET }}", False),
+            ("make build", "make build ${{ fromJSON(env.X) }}", False),
+        ],
+    )
+    def test_new_expressions(self, repo, old, new, allowed):
+        _workflow(repo, BUILD)
+        got, reason = _judge(_write(repo, _build(old, new)))
+        assert got is allowed, reason
+
+    def test_untrusted_reason(self, repo):
+        _workflow(repo, BUILD)
+        _, reason = _judge(_write(repo, _build("make build", "make ${{ github.event.pull_request.title }}")))
+        assert "untrusted input" in reason
+
+    def test_untrusted_index_form_is_detected(self):
+        assert expr_mod.UNTRUSTED_RE.search("github['event'].x")
+        assert expr_mod.UNTRUSTED_RE.search('github["head_ref"]')
+
+    def test_moving_a_secret_between_steps_asks(self, repo):
+        env = "        env:\n          T: ${{ secrets.X }}\n"
+        _workflow(repo, _build("        run: make check\n", "        run: make check\n" + env))
+        moved = _build("      - run: make build\n", "      - run: make build\n" + env)
+        assert not _judge(_write(repo, moved))[0]
+
+    def test_existing_expression_kept_verbatim_is_allowed(self, repo):
+        _workflow(repo, _build("make build", "make build ${{ inputs.target }}"))
+        new = _build("make build", "make build ${{ inputs.target }}").replace(
+            "make check", "make check2"
+        )
+        assert _judge(_write(repo, new))[0]
+
+    def test_step_named_after_secrets_is_editable(self, repo):
+        _workflow(repo, BUILD)
+        assert _judge(_edit(repo, "run: make check", "run: make check --strict"))[0]
+
+
+PRIVILEGED = {
+    "job write permission": (
+        "    runs-on: ubuntu-latest\n    strategy",
+        "    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    strategy",
+        "write permissions",
+    ),
+    "job write-all": (
+        "    runs-on: ubuntu-latest\n    strategy",
+        "    runs-on: ubuntu-latest\n    permissions: write-all\n    strategy",
+        "write permissions",
+    ),
+    "inherited write": ("  contents: read\n", "  contents: write\n", "write permissions"),
+    "inherited write-all": ("permissions:\n  contents: read\n", "permissions: write-all\n", "write permissions"),
+    "top-level id-token": ("  contents: read\n", "  contents: read\n  id-token: write\n", "id-token"),
+    "job id-token beside read": (
+        "    runs-on: ubuntu-latest\n    strategy",
+        "    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      id-token: write\n    strategy",
+        "id-token",
+    ),
+    "environment": (
+        "    runs-on: ubuntu-latest\n    strategy",
+        "    runs-on: ubuntu-latest\n    environment: ci\n    strategy",
+        "environment",
+    ),
+    "job env secret": (
+        "    runs-on: ubuntu-latest\n    strategy",
+        "    runs-on: ubuntu-latest\n    env:\n      T: ${{ secrets.X }}\n    strategy",
+        "secrets or token",
+    ),
+    "top-level env secret": (
+        "permissions:\n",
+        "env:\n  T: ${{ secrets.X }}\npermissions:\n",
+        "secrets or token",
+    ),
+    "step secret": (
+        "      - run: make build\n",
+        "      - run: make build\n        env:\n          NPM: ${{ secrets.NPM_TOKEN }}\n",
+        "secrets or token",
+    ),
+}
+
+
+class TestPrivilegedJobs:
+    @pytest.mark.parametrize("case", sorted(PRIVILEGED))
+    def test_step_edit_in_privileged_job_asks(self, repo, case):
+        old, new, why = PRIVILEGED[case]
+        _workflow(repo, _build(old, new))
+        allowed, reason = _judge(_edit(repo, "run: make check", "run: make check --strict"))
+        assert not allowed
+        assert "job `build` is privileged" in reason and why in reason, reason
+
+    def test_reusable_workflow_job(self, repo):
+        text = BUILD + "  call:\n    uses: org/repo/.github/workflows/x.yml@v1\n    with:\n      a: b\n"
+        _workflow(repo, text)
+        assert _judge(_write(repo, text.replace("a: b", "a: c")))[0] is False
+        _, reason = _judge(_write(repo, text + "    name: renamed\n"))
+        assert "reusable workflow call" in reason
+
+    @pytest.mark.parametrize(
+        "permissions",
+        ["permissions: read-all\n", "permissions: {}\n", "permissions:\n  contents: read\n  id-token: none\n"],
+    )
+    def test_read_only_permissions_are_unprivileged(self, repo, permissions):
+        text = BUILD.replace("permissions:\n  contents: read\n", permissions)
+        _workflow(repo, text)
+        assert _judge(_edit(repo, "run: make check", "run: make check --strict"))[0]
+
+    def test_no_permissions_block_is_not_seen(self, repo):
+        text = BUILD.replace("permissions:\n  contents: read\n", "")
+        _workflow(repo, text)
+        assert _judge(_edit(repo, "run: make check", "run: make check --strict"))[0]
+
+    def test_swapping_a_secret_in_a_privileged_job_asks(self, repo):
+        text = _build("        run: make check\n", "        run: make check\n        env:\n          T: ${{ secrets.NPM_TOKEN }}\n")
+        _workflow(repo, text)
+        assert not _judge(_edit(repo, "secrets.NPM_TOKEN", "secrets.AWS_PROD_KEY"))[0]
+
+    @pytest.mark.parametrize(
+        "old,new,allowed",
+        [
+            ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    timeout-minutes: 5\n", True),
+            ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n", True),
+            ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    needs: []\n", False),
+        ],
+    )
+    def test_job_keys_on_unprivileged_job(self, repo, old, new, allowed):
+        _workflow(repo, BUILD)
+        assert _judge(_write(repo, _build(old, new)))[0] is allowed
+
+
+class TestTriggersWithOtherEvents:
+    def test_paths_change_beside_schedule_and_dispatch(self, repo):
+        _workflow(repo, BUILD)
+        new = _build("paths: [src/**]", "paths: [src/**, lib/**]")
+        assert _judge(_write(repo, new), FILTERS)[0]
+
+    def test_schedule_change_asks(self, repo):
+        _workflow(repo, BUILD)
+        assert not _judge(_write(repo, _build("0 3 * * *", "0 4 * * *")), BOTH)[0]
+
+    def test_dispatch_given_inputs_asks(self, repo):
+        _workflow(repo, BUILD)
+        new = _build("  workflow_dispatch:\n", "  workflow_dispatch:\n    inputs:\n      x: {}\n")
+        assert not _judge(_write(repo, new), BOTH)[0]
+
+    @pytest.mark.parametrize("values,allowed", [(BOTH, True), (FILTERS, False)])
+    def test_on_as_a_list_with_a_step_edit(self, repo, values, allowed):
+        text = BUILD.replace(BUILD[BUILD.index("on:"):BUILD.index("permissions:")], "on: [push, workflow_dispatch]\n")
+        _workflow(repo, text)
+        assert _judge(_edit(repo, "run: make check", "run: make check2"), values)[0] is allowed
+
+    def test_on_list_changed_asks(self, repo):
+        text = BUILD.replace(BUILD[BUILD.index("on:"):BUILD.index("permissions:")], "on: [push]\n")
+        _workflow(repo, text)
+        assert not _judge(_edit(repo, "on: [push]", "on: [push, pull_request]"), BOTH)[0]
+
+
+class TestBounds:
+    @pytest.mark.parametrize("depth", [1000, 5000, 60000])
+    @pytest.mark.parametrize("side", ["before", "after"])
+    def test_deep_flow_nesting_asks_fast(self, repo, depth, side):
+        nested = "x: " + "[" * depth + "]" * depth + "\n"
+        if side == "before":
+            _workflow(repo, CI + nested)
+            call = _write(repo, CI)
+        else:
+            call = _write(repo, CI + nested)
+        started = time.monotonic()
+        allowed, reason = _judge(call, BOTH)
+        assert not allowed and "deep" in reason
+        assert time.monotonic() - started < 1
+
+    def test_deep_block_nesting_asks_fast(self, repo):
+        nested = "x:\n" + "".join(" " * (i + 1) + f"k{i}:\n" for i in range(600))
+        started = time.monotonic()
+        allowed, reason = _judge(_write(repo, CI + nested), BOTH)
+        assert not allowed and "deep" in reason
+        assert time.monotonic() - started < 1
+
+    def test_moderate_nesting_is_still_analysed(self, repo):
+        new = CI.replace("  FOO: bar", "  FOO: bar\n  NESTED: " + "[" * 10 + "]" * 10)
+        _, reason = _judge(_write(repo, new), BOTH)
+        assert "`env`" in reason
+
+    def test_deadline_ends_in_ask(self, repo, monkeypatch):
+        monkeypatch.setattr(workflow_edit, "ANALYSIS_SECONDS", -1.0)
+        allowed, reason = _judge(_edit(repo, "make lint", "make lint2"))
+        assert not allowed and "too long" in reason
+
+
+class TestRepositoryScope:
+    def test_nested_repository_asks(self, repo):
+        nested = repo / "vendor" / "lib"
+        (nested / ".git").mkdir(parents=True)
+        (nested / ".github" / "workflows").mkdir(parents=True)
+        (nested / ".github" / "workflows" / "ci.yml").write_text(CI)
+        allowed, reason = _judge(_edit(repo, "make lint", "make lint2", path="vendor/lib/.github/workflows/ci.yml"))
+        assert not allowed and "this session's config" in reason
+
+    def test_other_repository_asks(self, repo, tmp_path):
+        other = tmp_path / "other"
+        (other / ".git").mkdir(parents=True)
+        (other / ".github" / "workflows").mkdir(parents=True)
+        (other / ".github" / "workflows" / "ci.yml").write_text(CI)
+        tool_input = {
+            "file_path": str(other / ".github/workflows/ci.yml"),
+            "old_string": "make lint",
+            "new_string": "make lint2",
+        }
+        call = claude_call({"tool_name": "Edit", "tool_input": tool_input, "cwd": str(repo)})
+        assert not _judge(call)[0]
+
+    def test_session_inside_nested_repository_uses_its_own(self, repo):
+        nested = repo / "vendor" / "lib"
+        (nested / ".git").mkdir(parents=True)
+        (nested / ".github" / "workflows").mkdir(parents=True)
+        (nested / ".github" / "workflows" / "ci.yml").write_text(CI)
+        tool_input = {
+            "file_path": str(nested / ".github/workflows/ci.yml"),
+            "old_string": "make lint",
+            "new_string": "make lint2",
+        }
+        call = claude_call({"tool_name": "Edit", "tool_input": tool_input, "cwd": str(nested)})
+        assert _judge(call)[0]
