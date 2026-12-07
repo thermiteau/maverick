@@ -260,8 +260,17 @@ through `do-issue-solo` Phase 8 step 5 onward. A project
 that merges story PRs through its own queue instead of the story's
 Phase 10 first runs `verification.gate_check_command`, if set, then
 `uv run maverick pr ready <repo> <pr> --expect-head <sha>` immediately
-before `gh pr merge --<method>` (`git_workflow.merge_method`), so a
-head that moved since the gates ran is never merged.
+before the merge, so a head that moved since the gates ran is never
+merged. The merge command follows `git_workflow.merge_as`, with
+`--<method>` from `git_workflow.merge_method`:
+
+- `app` (default): `uv run maverick gh-app gh -- pr merge <pr-url> --<method>`
+- `user`: `gh pr merge <pr-url> --<method>`
+
+If the coordinator dispatches agent-implementer itself (a
+conflict fix, say), the dispatch carries Grouping and Verification as
+`do-issue-solo`'s "Every implementer dispatch carries the
+settings" requires.
 
 ### Phase 5e: Wave completion
 

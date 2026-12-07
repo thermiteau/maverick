@@ -28,16 +28,24 @@ The dispatch gives you:
   - `fix`: the finding or failure to fix — a security finding, failing CI
     lines, a review defect — and nothing else. A grouped caller may pass
     several findings of one round together.
-- **Grouping** — `per_task` (one task; the default when not given) or
-  `grouped` (the tasks listed, in order).
-- **Verification** — `hooks` (the default when not given) or
-  `targeted`, and under `targeted` the **push flags** to push with.
+- **Grouping** — `per_task` (one task) or `grouped` (the tasks listed,
+  in order).
+- **Verification** — `hooks` or `targeted`, and under `targeted` the
+  **push flags** to push with.
 - **Files** the plan names for the task(s) (a starting point, not a fence).
 - **Stacked on** — the sibling branch, if the story branch is stacked.
 - A `maverick-issue: <N>` line.
 
 These values are the project's workflow settings, passed on by the
 caller. They are your rules for this dispatch, not an exception to them.
+If the dispatch leaves out Grouping or Verification, do not assume a
+default: read the effective settings yourself from the worktree, once,
+and use `implementer.grouping`, `verification.per_task` and
+`verification.push_flags` from them:
+
+```bash
+uv run maverick workflow-settings
+```
 
 If the worktree path or the task/finding is missing, return
 `status: blocked` at once; do not guess.
@@ -73,7 +81,9 @@ If the worktree path or the task/finding is missing, return
    interval the same way.
 5. **Commit** with a conventional message that references `#<N>`
    (`fix:` for a `fix`-mode change unless a better type fits). Never
-   `--no-verify` a commit: the commit hooks always run. If the project
+   `--no-verify` a commit: the commit hooks always run. Under `grouped`,
+   end each task's subject with `(#<N>, task <n>)`, so the caller can
+   tell from `git log` which tasks landed if you are cut off. If the project
    asks for a `Co-Authored-By` trailer, name the model you are running
    as, from your own system prompt, never one copied from an example.
 6. **Push.** If the branch is stacked, run the retarget check from

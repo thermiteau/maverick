@@ -34,7 +34,12 @@ class TestDefaults:
     def test_defaults_are_todays_behaviour(self):
         """A project that sets nothing must see exactly the pre-#185 workflow."""
         assert WORKFLOW_SETTING_DEFAULTS == {
-            "git_workflow": {"merge_method": "squash", "auto_merge": True, "app_approval": True},
+            "git_workflow": {
+                "merge_method": "squash",
+                "auto_merge": True,
+                "app_approval": True,
+                "merge_as": "app",
+            },
             "verification": {
                 "per_task": "hooks",
                 "push_flags": [],
@@ -71,7 +76,12 @@ class TestLayering:
             repo={"git_workflow": {"merge_method": "merge"}},
         )
         gw = read_workflow_settings()["git_workflow"]
-        assert gw == {"merge_method": "merge", "auto_merge": False, "app_approval": True}
+        assert gw == {
+            "merge_method": "merge",
+            "auto_merge": False,
+            "app_approval": True,
+            "merge_as": "app",
+        }
 
     def test_null_in_repo_unsets_user_gate(self, tmp_path: Path, monkeypatch):
         _stage(
@@ -84,7 +94,12 @@ class TestLayering:
 
     def test_dnh_values(self, tmp_path: Path, monkeypatch, capsys):
         dnh = {
-            "git_workflow": {"merge_method": "merge", "auto_merge": False, "app_approval": False},
+            "git_workflow": {
+                "merge_method": "merge",
+                "auto_merge": False,
+                "app_approval": False,
+                "merge_as": "user",
+            },
             "verification": {
                 "per_task": "targeted",
                 "push_flags": ["--no-verify"],
@@ -107,6 +122,7 @@ class TestValidation:
             ("git_workflow", "merge_method", "fast-forward"),
             ("git_workflow", "auto_merge", "yes"),
             ("git_workflow", "app_approval", 1),
+            ("git_workflow", "merge_as", "bot"),
             ("verification", "per_task", "none"),
             ("verification", "push_flags", "--no-verify"),
             ("verification", "push_flags", ["--no-verify; rm -rf /"]),
@@ -114,6 +130,22 @@ class TestValidation:
             ("verification", "push_flags", ["--force-with-lease"]),
             ("verification", "push_flags", ["-f"]),
             ("verification", "push_flags", ["--delete"]),
+            ("verification", "push_flags", ["--mirror"]),
+            ("verification", "push_flags", ["--repo=evil"]),
+            ("verification", "push_flags", ["--receive-pack=sh -c id"]),
+            ("verification", "push_flags", ["--receive-pack=git-receive-pack"]),
+            ("verification", "push_flags", ["--exec=id"]),
+            ("verification", "push_flags", ["--tags"]),
+            ("verification", "push_flags", ["-qf"]),
+            ("verification", "push_flags", ["-nq"]),
+            ("verification", "push_flags", ["--no-verify", "--set-upstream"]),
+            ("verification", "push_flags", ["--push-option="]),
+            ("verification", "push_flags", ["--push-option=a b"]),
+            ("verification", "push_flags", ["--push-option=$(id)"]),
+            ("verification", "push_flags", ["-o"]),
+            ("verification", "push_flags", ["-o", "--force"]),
+            ("verification", "push_flags", ["-o", "x;id"]),
+            ("verification", "push_flags", ["-ox"]),
             ("verification", "gate_command", 42),
             ("verification", "gate_command", "make gate\nrm -rf /"),
             ("verification", "gate_check_command", "x" * 1001),
@@ -154,7 +186,18 @@ class TestValidation:
         assert "implementer is not an object" in capsys.readouterr().err
 
     def test_plausible_push_flags_pass(self, tmp_path: Path, monkeypatch, capsys):
-        flags = ["--no-verify", "-q", "--push-option=ci.skip"]
+        flags = [
+            "--no-verify",
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "--atomic",
+            "--follow-tags",
+            "--push-option=ci.skip",
+            "-o",
+            "ci.variable=KEY=value",
+        ]
         _stage(
             tmp_path,
             monkeypatch,
@@ -194,7 +237,14 @@ class TestRendering:
 
 class TestHealingAndInit:
     def test_git_workflow_keys_do_not_trip_healing(self):
-        raw = {"git_workflow": {"merge_method": "merge", "auto_merge": False, "app_approval": False}}
+        raw = {
+            "git_workflow": {
+                "merge_method": "merge",
+                "auto_merge": False,
+                "app_approval": False,
+                "merge_as": "user",
+            }
+        }
         assert config._has_unknown_keys(raw) == []
 
     def test_config_knows_every_git_workflow_setting(self):

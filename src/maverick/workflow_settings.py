@@ -13,6 +13,7 @@ which the repo file overrides key by key)::
     git_workflow.merge_method        "squash" | "merge" | "rebase"
     git_workflow.auto_merge          bool
     git_workflow.app_approval        bool
+    git_workflow.merge_as            "app" | "user"
     verification.per_task            "hooks" | "targeted"
     verification.push_flags          list of git push flags
     verification.gate_command        shell string or null
@@ -46,6 +47,7 @@ WORKFLOW_SETTING_DEFAULTS: dict[str, dict[str, Any]] = {
         "merge_method": "squash",
         "auto_merge": True,
         "app_approval": True,
+        "merge_as": "app",
     },
     "verification": {
         "per_task": "hooks",
@@ -64,17 +66,28 @@ WORKFLOW_SETTING_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 MERGE_METHODS = ("squash", "merge", "rebase")
+MERGE_IDENTITIES = ("app", "user")
 PER_TASK_MODES = ("hooks", "targeted")
 GROUPING_MODES = ("per_task", "grouped")
 EJECT_MODES = ("keep", "destroy")
 MAX_TASKS_RANGE = (1, 10)
 _MAX_COMMAND_LEN = 1000
 
-#: A plausible `git push` flag: ``--no-verify``, ``-q``, ``--push-option=ci.skip``.
-_PUSH_FLAG_RE = re.compile(r"^--?[A-Za-z][A-Za-z0-9-]*(=[A-Za-z0-9._/:,+-]*)?$")
-#: Push flags that rewrite or delete remote history. The scope guard refuses
-#: them anyway; refusing them here keeps them out of every dispatch text.
-_REFUSED_PUSH_FLAGS = ("-f", "--force", "--mirror", "--delete", "-d", "--prune", "--all")
+#: The only `git push` flags a project may configure. An allowlist, not a
+#: deny-list: flags such as ``--receive-pack=`` or ``--exec=`` run commands
+#: on the remote side, and ``--repo=`` redirects the push.
+ALLOWED_PUSH_FLAGS = (
+    "--no-verify",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--atomic",
+    "--follow-tags",
+)
+#: A push option's value (``ci.skip``, ``merge_request.create``,
+#: ``ci.variable=KEY=value``): word characters, dots, dashes, ``=``.
+_PUSH_OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.=-]{0,99}$")
 
 
 class _Invalid(Exception):
@@ -118,12 +131,19 @@ def _command_list(value: Any) -> Any:
 def _push_flags(value: Any) -> Any:
     if not isinstance(value, list) or not all(isinstance(f, str) for f in value):
         raise _Invalid("is not a list of git push flags")
-    for flag in value:
-        if not _PUSH_FLAG_RE.match(flag):
-            raise _Invalid(f"holds {flag!r}, which is not a git push flag")
-        name = flag.split("=", 1)[0]
-        if name in _REFUSED_PUSH_FLAGS or name.startswith("--force"):
-            raise _Invalid(f"holds {flag!r}, which rewrites or deletes remote history")
+    allowed = ", ".join((*ALLOWED_PUSH_FLAGS, "--push-option=<value>", "-o <value>"))
+    items = iter(value)
+    for flag in items:
+        if flag in ALLOWED_PUSH_FLAGS:
+            continue
+        if flag.startswith("--push-option="):
+            option = flag.removeprefix("--push-option=")
+        elif flag == "-o":
+            option = next(items, "")
+        else:
+            raise _Invalid(f"holds {flag!r}; allowed flags are {allowed}")
+        if not _PUSH_OPTION_VALUE_RE.match(option):
+            raise _Invalid(f"holds a push option value {option!r} that is not allowed")
     return list(value)
 
 
@@ -139,6 +159,7 @@ _VALIDATORS: dict[str, dict[str, Callable[[Any], Any]]] = {
         "merge_method": _choice(MERGE_METHODS),
         "auto_merge": _boolean,
         "app_approval": _boolean,
+        "merge_as": _choice(MERGE_IDENTITIES),
     },
     "verification": {
         "per_task": _choice(PER_TASK_MODES),

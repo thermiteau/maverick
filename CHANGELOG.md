@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `omitClaudeMd` have no per-dispatch parameter and cannot be overridden
   per project.
 - **Workflow settings in the project config** (#185). The merge method,
-  auto-merge, App approval, per-task verification and push flags, the
+  auto-merge, App approval, merge identity (the App or the session's own
+  login), per-task verification and push flags, the
   gate and gate-check commands, project steps before the PR, implementer
   grouping and the worktree on eject are keys (`git_workflow.*`,
   `verification.*`, `implementer.*`, `worktree.on_eject`) that
@@ -41,7 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the effective values (`--json`, or one dotted key), `maverick
   preflight` lists them for the workflow skills with non-defaults
   marked, and an invalid value falls back to its default with a
-  warning. A grouped implementer returns one result block per task.
+  warning; push flags are an allowlist. A grouped implementer returns
+  one result block per task, and every implementer dispatch, `task` or
+  `fix`, carries the grouping and verification values.
 
 ### Fixed
 

@@ -415,7 +415,7 @@ _VALID_KEYS: dict[str, set[str]] = {
 #: ``git_workflow`` keys owned by ``maverick.workflow_settings`` (#185). They
 #: stay out of ``CONFIG_DEFAULTS`` so ``maverick init`` never writes them
 #: unasked, but they are valid keys, so config healing keeps them.
-WORKFLOW_GIT_KEYS = frozenset({"merge_method", "auto_merge", "app_approval"})
+WORKFLOW_GIT_KEYS = frozenset({"merge_method", "auto_merge", "app_approval", "merge_as"})
 _VALID_KEYS["git_workflow"] |= WORKFLOW_GIT_KEYS
 
 # Maps legacy key names to their current equivalents (within the same section).
