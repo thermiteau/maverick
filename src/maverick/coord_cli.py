@@ -11,6 +11,8 @@ Usage shape:
     uv run maverick coord heartbeat <repo> <issue>
     uv run maverick coord heartbeat-loop <repo> <issue> [--interval SECS]
     uv run maverick coord release  <repo> <issue> [--reason R]
+    uv run maverick coord authorize <repo> <issue> <scope>
+    uv run maverick coord authorize <repo> --issues N,N,N <scope> [--json]
     uv run maverick coord takeover <repo> <issue> [--scope N,N,N] [--reason R]
     uv run maverick dag show       <repo> <epic>
     uv run maverick dag waves      <repo> <epic>
@@ -42,6 +44,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from maverick import authorize_batch as ab
 from maverick import (
     coordinator,
     dag,
@@ -141,14 +144,77 @@ def _coord_release_all(args: argparse.Namespace) -> int:
     return 0
 
 
+#: ``coord authorize`` batch exit codes: 0 every issue granted or verified,
+#: 2 usage error or invalid request (nothing checked, as argparse), 3 some
+#: but not all, 4 none.
+_BATCH_EXIT = {"all": 0, "partial": 3, "none": 4}
+_USAGE_EXIT = 2
+
+
 def _coord_authorize(args: argparse.Namespace) -> int:
+    # `issue` and `scope` share one positional list: an optional positional
+    # before a required one is parsed inconsistently across Python versions
+    # when options are interleaved (`<repo> --issues 1,2 infra`).
+    batch = bool(args.issues or args.label or args.milestone)
+    if batch:
+        if len(args.targets) != 1:
+            print(
+                "authorize: with --issues/--label/--milestone give only "
+                "<repo> <scope>, not an issue number",
+                file=sys.stderr,
+            )
+            return _USAGE_EXIT
+        return _coord_authorize_batch(args, args.targets[0])
+    if len(args.targets) != 2:
+        args._parser.error("expected <repo> <issue> <scope>")
     try:
-        auth = coordinator.authorize(args.repo, args.issue, args.scope)
+        issue = int(args.targets[0])
+    except ValueError:
+        args._parser.error(f"argument issue: invalid int value: {args.targets[0]!r}")
+    try:
+        auth = coordinator.authorize(args.repo, issue, args.targets[1])
     except coordinator.AuthorizationRejected as e:
         print(f"authorization rejected: {e}", file=sys.stderr)
         return 2
     _json_print(auth)
     return 0
+
+
+def _coord_authorize_batch(args: argparse.Namespace, scope: str) -> int:
+    try:
+        ab.validate_repo(args.repo)
+        issues = ab.parse_issue_list(args.issues or [])
+        if args.label or args.milestone:
+            issues += ab.select_open_issues(
+                args.repo, args.label or [], args.milestone
+            )
+        report = ab.authorize_batch(args.repo, issues, scope)
+    except ab.BatchRequestError as e:
+        print(f"authorize: {e}", file=sys.stderr)
+        return _USAGE_EXIT
+    if args.json:
+        _json_print(report)
+    else:
+        _print_authorize_table(report)
+    verified = [r for r in report["results"] if r["status"] == ab.VERIFIED]
+    if verified and not report["grants_written"]:
+        reasons = sorted({r["reason"] for r in verified})
+        print(f"no grant written: {'; '.join(reasons)}", file=sys.stderr)
+    return _BATCH_EXIT[report["outcome"]]
+
+
+def _print_authorize_table(report: dict[str, Any]) -> None:
+    rows = report["results"]
+    width = max(len(r["status"]) for r in rows)
+    print(f"{'ISSUE':<8}{'STATUS':<{width + 2}}DETAIL")
+    for r in rows:
+        detail = r["worktree"] or r.get("reason") or ""
+        print(f"#{r['issue']:<7}{r['status']:<{width + 2}}{detail}")
+    ok = sum(1 for r in rows if r["status"] in ab.OK_STATUSES)
+    print(
+        f"\n{ok} of {len(rows)} issue(s) authorize {report['scope']!r} "
+        f"in {report['repo']}"
+    )
 
 
 def _coord_takeover(args: argparse.Namespace) -> int:
@@ -791,13 +857,45 @@ def build_subparsers(subparsers: argparse._SubParsersAction) -> None:
             "Verify the GitHub issue explicitly authorizes a guarded scope "
             "(label maverick-authorize-<scope> or a 'Maverick-Authorize: <scope>' "
             "body line) and record it in .maverick/session-auth.json for the "
-            "scope-guard hook. Exits 2 if the issue does not authorize it."
+            "scope-guard hook. Exits 2 if the issue does not authorize it. "
+            "Batch form: <repo> --issues N,N,N <scope> (or --label/--milestone) "
+            "verifies each issue the same way, writes each grant only into "
+            "that issue's own story worktree, and reports the rest; exits 0 "
+            "when every issue passed, 3 when some did, 4 when none did, 2 on "
+            "a usage error or invalid request."
         ),
     )
-    p.add_argument("repo")
-    p.add_argument("issue", type=int)
-    p.add_argument("scope", help="Guarded scope to authorize (e.g. infra)")
-    p.set_defaults(_handler=_coord_authorize)
+    p.add_argument("repo", help="owner/name; set GH_HOST for another host, as for gh")
+    p.add_argument(
+        "targets",
+        nargs="+",
+        metavar="[issue] scope",
+        help="Issue number then guarded scope (e.g. 42 infra); only the "
+        "scope in the batch form",
+    )
+    p.add_argument(
+        "--issues",
+        action="append",
+        metavar="N,N,N",
+        help="Batch form: comma-separated issue numbers; repeatable. At most "
+        f"{ab.MAX_BATCH_ISSUES} distinct issues per call",
+    )
+    p.add_argument(
+        "--label",
+        action="append",
+        help="Batch form: select open issues carrying this label; repeatable "
+        "(an issue must carry every label given)",
+    )
+    p.add_argument(
+        "--milestone",
+        help="Batch form: select open issues in this milestone",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Batch form: print the per-issue results as JSON",
+    )
+    p.set_defaults(_handler=_coord_authorize, _parser=p)
 
     p = coord_sub.add_parser("takeover", help="Take over a stale lease")
     p.add_argument("repo")

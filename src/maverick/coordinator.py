@@ -608,9 +608,26 @@ def authorize(
     edits to that file), so an agent cannot self-grant a scope the issue
     never authorized.
     """
+    scope = scope.strip().lower()
+    verify_authorization(repo, issue, scope, env=env)
+    auth = record_grant(SESSION_AUTH_PATH, repo, issue, scope)
+    mirror_grant(repo, issue, auth["scopes"], env=env)
+    return auth
+
+
+def verify_authorization(
+    repo: str, issue: int, scope: str, env: dict[str, str] | None = None
+) -> None:
+    """Raise :class:`AuthorizationRejected` unless the issue authorizes *scope*.
+
+    The single source of the authorization rule, shared by ``coord
+    authorize`` and its batch form: the ``maverick-authorize-<scope>`` label
+    is read first, and the issue body only when the label is absent. *scope*
+    must already be normalised (stripped, lower case). GitHub errors
+    propagate to the caller.
+    """
     import re
 
-    scope = scope.strip().lower()
     labels = _issue_labels(repo, issue)
     granted = f"{AUTHORIZE_LABEL_PREFIX}{scope}" in labels
 
@@ -630,27 +647,42 @@ def authorize(
             f"{scope}' line to the issue body."
         )
 
+
+def record_grant(path: Path, repo: str, issue: int, scope: str) -> dict[str, Any]:
+    """Write a verified grant to the session-auth file at *path*.
+
+    Call only after :func:`verify_authorization` passed for the same repo,
+    issue and scope. Scopes already granted for the same issue are kept;
+    a file recording another issue is replaced.
+    """
     auth: dict[str, Any] = {"repo": repo, "issue": issue, "scopes": [scope]}
     try:
-        existing = json.loads(SESSION_AUTH_PATH.read_text())
+        existing = json.loads(path.read_text())
         if existing.get("repo") == repo and existing.get("issue") == issue:
             merged = sorted(set(existing.get("scopes") or []) | {scope})
             auth["scopes"] = merged
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, AttributeError):
         pass
     auth["granted_at"] = _now_iso()
-    SESSION_AUTH_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SESSION_AUTH_PATH.write_text(json.dumps(auth, indent=2) + "\n")
-    # Mirror to the durable task-progress marker so a resuming instance can
-    # re-derive the local auth file from GitHub. Best-effort: the local
-    # grant (verified above) is the enforcement input either way.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(auth, indent=2) + "\n")
+    return auth
+
+
+def mirror_grant(
+    repo: str, issue: int, scopes: list[str], env: dict[str, str] | None = None
+) -> None:
+    """Mirror granted scopes to the durable task-progress marker.
+
+    Best-effort: the local grant (verified on the issue) is the enforcement
+    input either way, and the marker is never read back as a grant.
+    """
     try:
         from maverick.gh_state import patch_task_progress
 
-        patch_task_progress(repo, issue, {"authorized": auth["scopes"]}, env=env)
+        patch_task_progress(repo, issue, {"authorized": scopes}, env=env)
     except Exception:
         pass
-    return auth
 
 
 def takeover(

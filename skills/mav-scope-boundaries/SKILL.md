@@ -33,7 +33,11 @@ hook blocks an action you believe is authorized:
 - **Infrastructure:** record the issue-level authorization with
   `uv run maverick coord authorize <repo> <issue> infra` (requires the
   `maverick-authorize-infra` label or a `Maverick-Authorize: infra` body
-  line on the issue). Never write `.maverick/session-auth.json` directly.
+  line on the issue). A coordinator can do it for a list of issues with
+  `uv run maverick coord authorize <repo> --issues N,N,N infra`, which
+  applies the same check to each and writes each grant only into that
+  issue's own story worktree. Never write `.maverick/session-auth.json`
+  directly.
 - **Destructive git:** ask the user for consent in the current session;
   in autonomous mode there is no consent path — do not work around the
   block.

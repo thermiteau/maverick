@@ -196,6 +196,16 @@ Create the worktree:
 uv run maverick worktree create <branch> [--base <sibling-branch>]
 ```
 
+If any story in the wave needs a guarded scope (it carries the
+`maverick-authorize-infra` label or a `Maverick-Authorize: infra` body
+line), grant it for the whole wave once the worktrees exist:
+```bash
+uv run maverick coord authorize <repo> --issues <story1>,<story2>,… infra
+```
+Each grant lands only in that story's own worktree. Stories reported
+`not_authorized` are not authorized for infrastructure work: do not
+dispatch them as such; see `mav-multi-instance-coordination`.
+
 ### Phase 5c: Parallel-or-serial decision
 
 Decide based on:

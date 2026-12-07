@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`maverick coord authorize` takes a list of issues** (#170).
+  `maverick coord authorize <repo> --issues 791,808,814 infra` (comma-separated
+  and/or repeated; `--label` and `--milestone` select open issues) verifies each
+  issue exactly as the single-issue form does, through the same function, and
+  writes each grant only into that issue's own story worktree, never the
+  caller's checkout, and only when the checkout's `origin` (or the URL
+  `gh repo view` reports) is `<repo>` on the host `gh` queries (`GH_HOST`,
+  else `github.com`). `<repo>` must be `owner/name`. Otherwise authorized
+  issues are reported `verified`, nothing is written, and stderr says
+  `no grant written: <reason>`; `--json` carries a `grants_written` count.
+  Issues that lack the authorization or fail to verify are
+  reported rather than failing the batch; one GitHub error does not stop the
+  rest. Output is a table or `--json`; exit 0 when every issue passed, 3 when
+  some did, 4 when none did, 2 for a usage error or invalid request. At most
+  50 distinct issues per call, numbers 1 to 9,999,999; duplicates are checked
+  once. The single-issue form is unchanged except that an existing grant file
+  holding valid JSON that is not an object is now overwritten instead of
+  crashing the command.
+
 ### Fixed
 
 - **The issue planner and analyst can write the body they post** (#191).

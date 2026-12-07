@@ -60,7 +60,11 @@ that enforce them at the tool-call boundary:
   [docs/scope-boundaries.md](docs/scope-boundaries.md)).
 - Infrastructure changes in autonomous runs require **verified
   issue-level authorization** (`maverick coord authorize`) — an agent
-  cannot self-grant a scope the issue never approved.
+  cannot self-grant a scope the issue never approved. At the start of a
+  backlog run a coordinator can grant a scope for many issues at once
+  (`maverick coord authorize <repo> --issues 791,808,814 infra`); each
+  issue is checked the same way, the ones lacking authorization are
+  reported, and each grant lands only in that issue's own worktree.
 - A **pre-merge auth scan** blocks auto-merging any PR that touches
   authentication surfaces or CI workflow definitions, regardless of the
   review verdict.

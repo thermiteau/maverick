@@ -194,7 +194,7 @@ The issue is then claimed atomically: a `claude-in-progress` label, a `maverick-
 
 Release is layered: explicit `coord release` at workflow boundaries, a SessionEnd hook that runs `coord release-all` on any exit path, and lease expiry as the machine-death backstop.
 
-If the issue explicitly authorizes guarded work (the `maverick-authorize-infra` label or a `Maverick-Authorize: infra` body line), the instance records it with `maverick coord authorize` — the scope-guard hook permits those edits in autonomous mode only against that verified grant.
+If the issue explicitly authorizes guarded work (the `maverick-authorize-infra` label or a `Maverick-Authorize: infra` body line), the instance records it with `maverick coord authorize` — the scope-guard hook permits those edits in autonomous mode only against that verified grant. A coordinator starting a backlog run can grant it for every story at once once their worktrees exist, for example `maverick coord authorize <repo> --issues 791,808,814 infra`; the same check runs for each issue, each grant lands only in that story's worktree, and issues lacking authorization are listed rather than failing the batch.
 
 **Resume is computed, not reconstructed.** A fresh instance runs `maverick coord resume-point`, which reads the `maverick-task-progress` marker (the single state surface: phase, branch, artefact comment ids), finds the PR via the recorded branch, inspects CI and the review-verdict marker, and returns exactly where to continue. Every phase below ends with a marker checkpoint, so re-entry advances one boundary at a time.
 
