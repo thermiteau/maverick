@@ -24,6 +24,28 @@ def _isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
 
 
+@pytest.fixture(autouse=True)
+def _no_gh(monkeypatch):
+    """No test reaches GitHub: an unstubbed base lookup fails (closed)."""
+    monkeypatch.setattr(scope_guard, "_gh_output", lambda cwd, args, extra_env: None)
+
+
+@pytest.fixture
+def gh_base(monkeypatch):
+    """Stub the guard's one gh call; record every call it makes."""
+    calls: list[list[str]] = []
+
+    def install(answer):
+        def fake(cwd, args, extra_env):
+            calls.append(list(args))
+            return answer(args) if callable(answer) else answer
+
+        monkeypatch.setattr(scope_guard, "_gh_output", fake)
+        return calls
+
+    return install
+
+
 @pytest.fixture(scope="module")
 def guard():
     return scope_guard
@@ -135,6 +157,203 @@ class TestProtectedBranches:
         # main is no longer protected when the project overrides the list
         monkeypatch.setattr(guard, "_current_branch", lambda cwd: "main")
         verdict = guard.decide(_bash("git commit -m x", cwd=str(tmp_path)))
+        assert verdict.decision == guard.ALLOW
+
+
+class TestPullRequestsIntoProtectedBranches:
+    """#187: merging into a protected branch is gated like pushing to it."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr merge 42 --squash",
+            "gh pr merge https://github.com/o/r/pull/42 --merge --delete-branch",
+            "gh pr merge feat/42-x -R o/r --auto --squash",
+            "gh pr merge",
+            "gh api -X PUT repos/o/r/pulls/42/merge",
+            "gh api --method=PUT /repos/{owner}/{repo}/pulls/42/merge -f merge_method=squash",
+            "gh api repos/o/r/pulls/42/merge -f merge_method=squash",
+            "make test && gh pr merge 42",
+            "bash -c 'gh pr merge 42 --squash'",
+        ],
+    )
+    def test_merge_into_protected_base_asks(self, guard, gh_base, command):
+        calls = gh_base("main")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert "protected branch 'main'" in verdict.reason
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr merge 42 --squash",
+            "gh api -X PUT repos/o/r/pulls/42/merge",
+        ],
+    )
+    def test_merge_into_unprotected_base_allowed_with_one_call(
+        self, guard, gh_base, command
+    ):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ALLOW, command
+        assert len(calls) == 1
+
+    def test_merge_resolves_the_named_pull_request(self, guard, gh_base):
+        calls = gh_base("develop")
+        guard.decide(_bash("gh pr merge 42 -R o/r --squash"))
+        assert calls == [
+            ["pr", "view", "42", "-R", "o/r", "--json", "baseRefName", "--jq", ".baseRefName"]
+        ]
+        calls.clear()
+        guard.decide(_bash("gh api -X PUT repos/o/r/pulls/42/merge"))
+        assert calls == [["api", "repos/o/r/pulls/42", "--jq", ".base.ref"]]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr merge 42 --squash",
+            "gh api -X PUT repos/o/r/pulls/42/merge",
+            "gh pr create --title x --body y",
+        ],
+    )
+    def test_unresolvable_base_is_refused(self, guard, command):
+        # The autouse stub answers None, as a network error or no PR would.
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert "cannot resolve the base branch" in verdict.reason
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr merge $PR --squash",
+            "cd elsewhere && gh pr merge 42",
+            "gh api -X PUT repos/{owner}/{repo}/pulls/$N/merge",
+        ],
+    )
+    def test_unknown_target_fails_closed_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr create --base main --title x --body y",
+            "gh pr create -B stable --fill",
+            "gh pr create --base=master --fill",
+        ],
+    )
+    def test_create_into_protected_base_asks_without_a_call(
+        self, guard, gh_base, command
+    ):
+        calls = gh_base("develop")
+        verdict = guard.decide(_bash(command))
+        assert verdict.decision == guard.ASK, command
+        assert "gh pr create targets protected branch" in verdict.reason
+        assert calls == []
+
+    def test_create_into_unprotected_base_allowed(self, guard, gh_base):
+        calls = gh_base("main")
+        verdict = guard.decide(_bash("gh pr create --base develop --fill"))
+        assert verdict.decision == guard.ALLOW
+        assert calls == []
+
+    def test_create_without_base_resolves_default_branch(self, guard, gh_base):
+        calls = gh_base(lambda args: "stable")
+        verdict = guard.decide(_bash("gh pr create --fill"))
+        assert verdict.decision == guard.ASK
+        assert calls == [
+            ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+        ]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "gh pr view 42",
+            "gh pr merge 42 --disable-auto",
+            "gh api repos/o/r/pulls/42/merge",  # GET: is it merged?
+            "gh api repos/o/r/pulls/42",
+            "gh pr list --base main",
+        ],
+    )
+    def test_reads_pass_without_a_call(self, guard, gh_base, command):
+        calls = gh_base("main")
+        assert guard.decide(_bash(command)).decision == guard.ALLOW, command
+        assert calls == []
+
+    def test_project_protected_list_applies(self, guard, gh_base, tmp_path):
+        (tmp_path / ".maverick").mkdir()
+        (tmp_path / ".maverick" / "config.json").write_text(
+            json.dumps({"scope_guards": {"protected_branches": ["staging", "demo"]}})
+        )
+        gh_base("staging")
+        verdict = guard.decide(_bash("gh pr merge 7", cwd=str(tmp_path)))
+        assert verdict.decision == guard.ASK
+        gh_base("main")
+        verdict = guard.decide(_bash("gh pr merge 7", cwd=str(tmp_path)))
+        assert verdict.decision == guard.ALLOW
+
+    def test_autonomous_merge_into_protected_is_denied(self, guard, gh_base):
+        gh_base("main")
+        call = _bash("gh pr merge 42 --squash")
+        resolved = guard.resolve(guard.decide(call), call, env={"MAVERICK_AUTONOMOUS": "1"})
+        assert resolved.decision == guard.DENY
+        assert "autonomous" in resolved.reason
+
+    def test_infra_grant_does_not_unlock_a_protected_merge(self, guard, gh_base, tmp_path):
+        (tmp_path / ".maverick").mkdir()
+        (tmp_path / ".maverick" / "session-auth.json").write_text(
+            json.dumps({"scopes": ["infra"]})
+        )
+        gh_base("main")
+        call = _bash("gh pr merge 42", cwd=str(tmp_path))
+        resolved = guard.resolve(guard.decide(call), call, env={"MAVERICK_AUTONOMOUS": "1"})
+        assert resolved.decision == guard.DENY
+
+
+class TestProjectConfigDiscovery:
+    """dnh#1787: a session in a subfolder still reads the project's config."""
+
+    def _protect_develop(self, root):
+        (root / ".maverick").mkdir()
+        (root / ".maverick" / "config.json").write_text(
+            json.dumps({"scope_guards": {"protected_branches": ["develop"]}})
+        )
+
+    def test_subfolder_reads_repository_config(self, guard, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        sub = repo / "saas" / "api"
+        sub.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        self._protect_develop(repo)
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "develop")
+        verdict = guard.decide(_bash("git commit -m x", cwd=str(sub)))
+        assert verdict.decision == guard.ASK
+
+    def test_walk_stops_at_linked_worktree_root(self, guard, tmp_path, monkeypatch):
+        main = tmp_path / "main"
+        (main / ".git").mkdir(parents=True)
+        self._protect_develop(main)
+        worktree = main / ".maverick" / "worktrees" / "issue-1"
+        sub = worktree / "src"
+        sub.mkdir(parents=True)
+        (worktree / ".git").write_text("gitdir: ../../../.git/worktrees/issue-1\n")
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "develop")
+        # The worktree has no config of its own: defaults apply, not main's.
+        verdict = guard.decide(_bash("git commit -m x", cwd=str(sub)))
+        assert verdict.decision == guard.ALLOW
+        self._protect_develop(worktree)
+        verdict = guard.decide(_bash("git commit -m x", cwd=str(sub)))
+        assert verdict.decision == guard.ASK
+
+    def test_outside_a_repository_only_cwd_counts(self, guard, tmp_path, monkeypatch):
+        self._protect_develop(tmp_path)
+        sub = tmp_path / "loose"
+        sub.mkdir()
+        monkeypatch.setattr(guard, "_current_branch", lambda cwd: "develop")
+        verdict = guard.decide(_bash("git commit -m x", cwd=str(sub)))
         assert verdict.decision == guard.ALLOW
 
 

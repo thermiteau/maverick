@@ -5,7 +5,9 @@ scope-boundary hard limits:
 
 1. **Destructive git operations** — force pushes, hard resets, forced
    branch deletion, remote branch deletion, tree-wide discards, history
-   rewriting, and commits/pushes on protected branches.
+   rewriting, commits/pushes on protected branches, and pull requests
+   opened into or merged into a protected branch (``gh pr create``,
+   ``gh pr merge``, ``gh api …/pulls/<n>/merge``).
 2. **Infrastructure changes** — edits to CI/CD workflow definitions,
    Dockerfiles, IaC templates, and orchestration manifests.
 3. **Production systems** — commands or fetches matching per-project
@@ -53,6 +55,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -143,10 +146,39 @@ _READ_ONLY_COMMANDS = frozenset(
 )
 
 
-def _load_project_guards(cwd: Path) -> dict:
-    """Read scope_guards from .maverick/config.json, tolerating anything."""
+def _project_config_path(cwd: Path) -> Path:
+    """The ``.maverick/config.json`` that governs *cwd*.
+
+    Walks up from *cwd* to the repository root — the first directory holding
+    a ``.git`` entry, which in a linked worktree is the worktree's own root
+    (its ``.git`` is a file) — and takes the nearest config on the way, so a
+    session or subagent started in a subfolder still reads the project's
+    protected branches (dnh#1787). Outside any repository only *cwd* itself
+    is consulted, so the user's ``~/.maverick/config.json`` is never taken
+    for a project's.
+    """
+    own = cwd / ".maverick" / "config.json"
     try:
-        raw = json.loads((cwd / ".maverick" / "config.json").read_text())
+        walked: list[Path] = []
+        for directory in (cwd.resolve(), *cwd.resolve().parents):
+            walked.append(directory)
+            if (directory / ".git").exists():
+                break
+        else:
+            return own  # not inside a repository
+        for directory in walked:
+            candidate = directory / ".maverick" / "config.json"
+            if candidate.is_file():
+                return candidate
+    except OSError:
+        pass
+    return own
+
+
+def _load_project_guards(cwd: Path) -> dict:
+    """Read scope_guards from the project's config, tolerating anything."""
+    try:
+        raw = json.loads(_project_config_path(cwd).read_text())
         guards = raw.get("scope_guards", {})
         return guards if isinstance(guards, dict) else {}
     except (OSError, json.JSONDecodeError, AttributeError):
@@ -533,6 +565,157 @@ def _check_git(
 
 
 # ---------------------------------------------------------------------------
+# Pull requests into protected branches (gh)
+# ---------------------------------------------------------------------------
+
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+#: ``gh pr merge`` options whose value is the next argument.
+_GH_PR_MERGE_VALUE_FLAGS = (
+    "-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject",
+    "-A", "--author-email", "--match-head-commit",
+)
+
+#: ``gh api`` options whose value is the next argument.
+_GH_API_VALUE_FLAGS = (
+    "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field",
+    "--input", "-q", "--jq", "-t", "--template", "--hostname", "--cache",
+    "-p", "--preview",
+)
+
+_GH_API_BODY_FLAGS = ("-f", "--raw-field", "-F", "--field", "--input")
+
+_PULL_MERGE_RE = re.compile(r"(?:^|/)repos/[^/]+/[^/]+/pulls/[^/?]+/merge/?(?:\?.*)?$")
+
+_SHELL_EXPANSION_RE = re.compile(r"[$`]")
+
+
+def _gh_output(cwd: Path, args: list[str], extra_env: dict[str, str]) -> str | None:
+    """Run ``gh <args>`` in *cwd* and return its stripped output.
+
+    The guard's only network call. ``None`` on any failure (no ``gh``,
+    not signed in, network error, timeout, empty output) — callers treat
+    that as an unresolvable base and fail closed.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**os.environ, **extra_env},
+        )
+    except Exception:
+        return None
+    out = result.stdout.strip()
+    return out if result.returncode == 0 and out else None
+
+
+def _gh_invocation(words: list[str]) -> tuple[list[str], dict[str, str]] | None:
+    """If *words* run ``gh``, its arguments and the env assignments before it."""
+    stripped = _strip_prefix(words)
+    if not stripped or Path(stripped[0]).name != "gh":
+        return None
+    prefix = words[: len(words) - len(stripped)]
+    env = dict(w.split("=", 1) for w in prefix if _ASSIGNMENT_RE.match(w))
+    return stripped[1:], env
+
+
+def _gh_api_method(args: list[str]) -> str:
+    """The HTTP method a ``gh api`` call uses (gh's own defaulting rules)."""
+    for i, arg in enumerate(args):
+        if arg in ("-X", "--method") and i + 1 < len(args):
+            return args[i + 1].upper()
+        if arg.startswith("--method="):
+            return arg.split("=", 1)[1].upper()
+        if re.fullmatch(r"-X[A-Za-z]+", arg):
+            return arg[2:].upper()
+    if any(a in _GH_API_BODY_FLAGS or a.startswith(("--raw-field=", "--field=", "--input="))
+           for a in args):
+        return "POST"
+    return "GET"
+
+
+def _protected_base_verdict(
+    action: str, base: str | None, protected: tuple[str, ...]
+) -> Verdict | None:
+    if base is None:
+        return Verdict(
+            ASK,
+            f"cannot resolve the base branch of the pull request {action} acts on, "
+            "so it is treated as a protected branch",
+        )
+    if base in protected:
+        return Verdict(ASK, f"{action} targets protected branch {base!r}")
+    return None
+
+
+def _check_gh(
+    args: list[str],
+    extra_env: dict[str, str],
+    cwd: Path,
+    protected: tuple[str, ...],
+    known_dir: bool = True,
+) -> Verdict | None:
+    """Merging into a protected branch is gated like pushing to it (#187).
+
+    Covers ``gh pr merge``, ``gh api`` writes to ``…/pulls/<n>/merge`` and
+    ``gh pr create`` into a protected base. The base is resolved with one
+    ``gh`` call; when it cannot be (no repository context, a shell
+    expansion, a failed call) the rule fails closed and asks.
+    """
+    if any(_SHELL_EXPANSION_RE.search(v) for v in extra_env.values()):
+        known_dir = False
+    if args[:2] == ["pr", "merge"]:
+        rest = args[2:]
+        if "--disable-auto" in rest:
+            return None
+        selector = (_positionals(rest, takes_value=_GH_PR_MERGE_VALUE_FLAGS) or [None])[0]
+        repo = (_option_value(rest, "-R", "--repo") or [None])[-1]
+        explicit = repo is not None or bool(selector and "://" in selector)
+        base = None
+        if (known_dir or explicit) and not any(
+            _SHELL_EXPANSION_RE.search(a) for a in rest
+        ):
+            query = ["pr", "view", *([selector] if selector else [])]
+            query += ["-R", repo] if repo else []
+            query += ["--json", "baseRefName", "--jq", ".baseRefName"]
+            base = _gh_output(cwd, query, extra_env)
+        return _protected_base_verdict("gh pr merge", base, protected)
+    if args[:2] == ["pr", "create"]:
+        rest = args[2:]
+        bases = _option_value(rest, "-B", "--base")
+        if bases:
+            base = bases[-1]
+            if _SHELL_EXPANSION_RE.search(base):
+                base = None
+        else:
+            # No --base: gh opens the pull request against the default branch.
+            repo = (_option_value(rest, "-R", "--repo") or [None])[-1]
+            base = None
+            if (known_dir or repo) and not (repo and _SHELL_EXPANSION_RE.search(repo)):
+                query = ["repo", "view", *([repo] if repo else [])]
+                query += ["--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+                base = _gh_output(cwd, query, extra_env)
+        return _protected_base_verdict("gh pr create", base, protected)
+    if args[:1] == ["api"]:
+        rest = args[1:]
+        endpoint = (_positionals(rest, takes_value=_GH_API_VALUE_FLAGS) or [""])[0]
+        if not _PULL_MERGE_RE.search(endpoint) or _gh_api_method(rest) == "GET":
+            return None
+        base = None
+        placeholders = "{" in endpoint
+        if (known_dir or not placeholders) and not _SHELL_EXPANSION_RE.search(endpoint):
+            pull = re.sub(r"/merge/?(?:\?.*)?$", "", endpoint)
+            hostname = _option_value(rest, "--hostname", "--hostname")[-1:]
+            query = ["api", pull, *(["--hostname", *hostname] if hostname else [])]
+            base = _gh_output(cwd, [*query, "--jq", ".base.ref"], extra_env)
+        return _protected_base_verdict("gh api …/merge", base, protected)
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Rule evaluation
 # ---------------------------------------------------------------------------
 
@@ -563,7 +746,8 @@ def _production_hit(text: str, extra_patterns: list) -> str | None:
 
 
 def decide(call: ToolCall) -> Verdict:
-    """Evaluate one tool call. Pure apart from git branch lookups."""
+    """Evaluate one tool call. Pure apart from git lookups and one gh call
+    resolving a pull request's base."""
     cwd = call.cwd
     guards = _load_project_guards(cwd)
     protected = tuple(
@@ -635,7 +819,8 @@ def decide(call: ToolCall) -> Verdict:
             return _coarse_shell_verdict(command, cwd, protected)
         verdict = _shell_verdict(segments, cwd, protected)
         if verdict is None and expanded is not None and _is_opaque(expanded):
-            coarse = _coarse_shell_verdict(command, cwd, protected)
+            # gh was already judged per segment: don't resolve a base twice.
+            coarse = _coarse_shell_verdict(command, cwd, protected, check_gh=False)
             verdict = coarse if coarse.decision != ALLOW else None
         if verdict and len(segments) > 1 and not verdict.always_deny:
             verdict.reason = verdict.reason.rstrip(".") + (
@@ -972,6 +1157,12 @@ def _shell_verdict(
             if verdict:
                 return verdict
     for seg in segments:
+        gh = _gh_invocation(seg.words)
+        if gh is not None:
+            verdict = _check_gh(*gh, cwd, protected, known_dir=not moves_dir)
+            if verdict:
+                return verdict
+    for seg in segments:
         for raw in seg.redirect_targets + _command_write_targets(seg.words):
             if _brace_uncertain(raw):
                 return Verdict(
@@ -987,7 +1178,7 @@ def _shell_verdict(
 
 
 def _coarse_shell_verdict(
-    command: str, cwd: Path, protected: tuple[str, ...]
+    command: str, cwd: Path, protected: tuple[str, ...], check_gh: bool = True
 ) -> Verdict:
     """Fallback for commands shlex cannot parse (unbalanced quotes).
 
@@ -997,6 +1188,7 @@ def _coarse_shell_verdict(
     # Descriptor plumbing (2>/dev/null, 2>&1) is never a file write.
     stripped = re.sub(r"\d*>>?\s*/dev/null|\d*>&\d+|&>\s*/dev/null", " ", command)
     writes = any(marker in stripped for marker in _WRITE_MARKERS)
+    moves_dir = bool(re.search(r"(^|[\s;&|(])(cd|pushd|popd)\s", command))
     if SESSION_AUTH_REL in command and writes:
         return Verdict(DENY, _SESSION_AUTH_DENY, always_deny=True)
     if ".maverick" in command and "config.json" in command and writes:
@@ -1005,6 +1197,11 @@ def _coarse_shell_verdict(
         tokens = _git_tokens(sub)
         if tokens is not None:
             verdict = _check_git(tokens, cwd, protected)
+            if verdict:
+                return verdict
+        gh = _gh_invocation(sub.split()) if check_gh else None
+        if gh is not None:
+            verdict = _check_gh(*gh, cwd, protected, known_dir=not moves_dir)
             if verdict:
                 return verdict
     if writes:

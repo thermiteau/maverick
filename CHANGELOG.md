@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The scope guard gates pull requests into protected branches** (#187).
+  `gh pr merge`, `gh api` writes to `…/pulls/<n>/merge` and `gh pr create`
+  into a protected base ask in interactive sessions and are denied in
+  autonomous mode, like a push. The base is resolved with one `gh` call; an
+  unresolvable base is treated as protected. The guard also finds
+  `.maverick/config.json` by walking up to the repository (or worktree)
+  root, so a session started in a subfolder uses the project's
+  `protected_branches` rather than the defaults (dnh#1787).
+
 ## [5.3.1] - 2026-11-13
 
 ### Changed
