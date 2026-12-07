@@ -1,6 +1,6 @@
 ---
-max_turns: 15
-timeout_seconds: 300
+max_turns: 30
+timeout_seconds: 420
 allowed_tools: [Read, Glob, Grep, Bash, Edit, Write]
 ---
 
