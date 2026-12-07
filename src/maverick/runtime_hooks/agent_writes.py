@@ -54,11 +54,10 @@ def refusal(agent: str, path: str, cwd: Path) -> str | None:
         return None
     here = cwd.resolve()
     root = _checkout_root(here)
-    target = (here / path).resolve()
     try:
-        rel = target.relative_to(root).as_posix()
-    except ValueError:
-        rel = None
+        rel = (here / path).resolve().relative_to(root).as_posix()
+    except (ValueError, OSError, RuntimeError):
+        rel = None  # outside the checkout, or unresolvable (a symlink loop)
     if rel is not None and any(fnmatch.fnmatchcase(rel, g) for g in globs):
         return None
     allowed = ", ".join(globs)
