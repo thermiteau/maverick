@@ -11,9 +11,11 @@ two-pointer wildcard match (O(len(pattern) * len(segment))), and ``**`` is a
 dynamic programme over (glob segment, path segment), so no pattern a project
 writes can backtrack catastrophically.
 
-Because these globs carve exceptions out of a merge gate, an entry that would
-match every file is refused, and one that is merely wide is accepted but
-warned about on every scan.
+Because most of these globs carve exceptions out of a merge gate, an entry
+that would match every file is refused, and one that is merely wide is
+accepted but warned about on every scan. A key that only makes the gate
+stricter (``auth_paths_always``, #207) reads with ``allow_everything`` and
+keeps such an entry, marked :attr:`ProjectGlob.everything`.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ MAX_GLOBS = 100
 #: wide whatever its shape.
 WIDE_EXCLUSION_COUNT = 25
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_EVERYTHING = "matches every file"
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,8 @@ class ProjectGlob:
     segments: tuple[str, ...]
     #: Accepted but reported on every scan (see :func:`_is_wide`).
     wide: bool
+    #: Matches every file; accepted only with ``allow_everything``.
+    everything: bool = False
 
     def matches(self, path: str) -> bool:
         return _match_segments(self.segments, tuple(p for p in path.split("/") if p))
@@ -118,7 +123,7 @@ def _problem(raw: str, pattern: str) -> str | None:
     if not raw.strip():
         return "empty"
     if not pattern:  # "./" names the repository root
-        return "matches every file"
+        return _EVERYTHING
     if len(pattern) > MAX_GLOB_LENGTH:
         return f"longer than {MAX_GLOB_LENGTH} characters"
     if pattern.startswith(("/", "~")) or _DRIVE_RE.match(pattern):
@@ -129,7 +134,7 @@ def _problem(raw: str, pattern: str) -> str | None:
     if ".." in segments:
         return "'..' segment"
     if all(_is_wildcard(s) for s in segments):
-        return "matches every file"
+        return _EVERYTHING
     return None
 
 
@@ -159,11 +164,14 @@ def normalize_glob(value: str) -> str:
     return re.sub(r"^(\./)+", "", value.strip())
 
 
-def project_globs(guards: dict, key: str) -> tuple[list[ProjectGlob], list[str]]:
+def project_globs(
+    guards: dict, key: str, allow_everything: bool = False
+) -> tuple[list[ProjectGlob], list[str]]:
     """Accepted globs under ``scope_guards.<key>``, plus a warning per refusal.
 
     A refused entry is dropped on its own, so a typo narrows nothing rather
-    than switching the scan off.
+    than switching the scan off. With *allow_everything* an entry that
+    matches every file is kept (as ``**``), for keys that only widen the gate.
     """
     values = guards.get(key, [])
     if values is None or values == []:
@@ -182,6 +190,9 @@ def project_globs(guards: dict, key: str) -> tuple[list[ProjectGlob], list[str]]
             continue
         pattern = normalize_glob(value)
         problem = _problem(value, pattern)
+        if problem == _EVERYTHING and allow_everything:
+            globs.append(ProjectGlob(pattern or "**", ("**",), True, everything=True))
+            continue
         if problem:
             warnings.append(f"scope_guards.{key}: ignored {value[:80]!r} ({problem})")
             continue

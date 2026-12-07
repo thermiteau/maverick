@@ -448,29 +448,52 @@ def _issue_policy(args: argparse.Namespace) -> int:
 def _pr_auth_scan(args: argparse.Namespace) -> int:
     from maverick import pr_gate
 
+    as_json = getattr(args, "json", False)
     try:
         files = pr_gate.pr_changed_files(args.repo, args.pr)
         guards = pr_gate.pr_base_guards(args.repo, args.pr)
     except subprocess.CalledProcessError as e:
         print(f"auth-scan error: {e.stderr or e}", file=sys.stderr)
+        if as_json:
+            _json_print({"status": "error", "error": str(e.stderr or e).strip()})
         return 2
     try:
         diff = pr_gate.pr_diff(args.repo, args.pr)
     except (subprocess.CalledProcessError, ValueError):
         diff = None  # no comment-only clearing; the scan stays conservative
     result = pr_gate.scan(files, diff=diff, guards=guards)
-    for warning in result.warnings:
-        print(f"config warning (base branch): {warning}")
-    for path, why in result.cleared.items():
-        print(f"cleared ({why}): {path}")
-    for path, why in result.excluded.items():
-        print(f"excluded by project config ({why}): {path}")
-    advisory = (
+    advisory = bool(
         result.auth_hits
         and pr_gate.auth_scan_advisory(guards=guards)
         and (args.security_verdict or "").upper() == "PASS"
     )
     gated = result.ci_hits + ([] if advisory else result.auth_hits)
+    config_changed = any(
+        p in pr_gate.GATED_FILES for p in map(pr_gate.normalize_path, gated)
+    )
+    if as_json:
+        _json_print(
+            {
+                "status": "gated" if gated else "clean",
+                "files_scanned": len(files),
+                "gated": gated,
+                "advisory": result.auth_hits if advisory else [],
+                "held": result.held,
+                "cleared": result.cleared,
+                "excluded": result.excluded,
+                "warnings": result.warnings,
+                "guard_config_changed": config_changed,
+            }
+        )
+        return 3 if gated else 0
+    for warning in result.warnings:
+        print(f"config warning (base branch): {warning}")
+    for path, why in result.held.items():
+        print(f"held by project config ({why}): {path}")
+    for path, why in result.cleared.items():
+        print(f"cleared ({why}): {path}")
+    for path, why in result.excluded.items():
+        print(f"excluded by project config ({why}): {path}")
     if advisory:
         print(
             "advisory (scope_guards.auth_scan, security review PASS) — "
@@ -482,7 +505,7 @@ def _pr_auth_scan(args: argparse.Namespace) -> int:
         print("gated paths touched — do not auto-merge; eject to needs-human:")
         for path in gated:
             print(f"  {path}")
-        if any(p in pr_gate.GATED_FILES for p in map(pr_gate.normalize_path, gated)):
+        if config_changed:
             print(
                 "this PR changes the guard config: the scan used the base "
                 "branch's scope_guards, and a human must review the change"
@@ -1141,12 +1164,18 @@ def build_subparsers(subparsers: argparse._SubParsersAction) -> None:
             ".maverick/config.json -> scope_guards.auth_paths (extra tokens), "
             "auth_paths_exclude (tokens to drop), test_paths (extra test "
             "globs), auth_paths_exclude_paths (globs to drop; each exclusion "
-            "is listed) and auth_scan ('advisory'), read from the PR's base "
-            "branch."
+            "is listed), auth_paths_always (globs always held as auth code, "
+            "over every clearing rule) and auth_scan ('advisory'), read from "
+            "the PR's base branch."
         ),
     )
     p.add_argument("repo")
     p.add_argument("pr", help="PR number or URL")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the result as JSON (same exit codes).",
+    )
     p.add_argument(
         "--security-verdict",
         choices=["PASS", "FINDINGS", "BLOCKING"],

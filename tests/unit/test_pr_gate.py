@@ -561,3 +561,215 @@ class TestAuthScanCliProjectGlobs:
         assert "  src/auth.ts" in out and "  .maverick/config.json" in out
         assert "this PR changes the guard config" in out
         assert "excluded by project config" not in out
+
+
+class TestAuthPathsAlways:
+    """``scope_guards.auth_paths_always`` holds a file over every clearing rule (#207)."""
+
+    @pytest.mark.parametrize(
+        "path, clearing",
+        [
+            ("packages/crypto/e2e/session.ts", {}),
+            ("packages/crypto/__e2e__/session.ts", {}),
+            ("packages/crypto/tests/session.ts", {}),
+            ("packages/crypto/session.test.ts", {}),
+            ("packages/crypto/session.ts", {"test_paths": ["packages/crypto/**"]}),
+            ("packages/crypto/session.ts", {"auth_paths_exclude": ["session"]}),
+            (
+                "packages/crypto/session.ts",
+                {"auth_paths_exclude_paths": ["packages/crypto/session.ts"]},
+            ),
+        ],
+    )
+    def test_wins_over_each_clearing_rule(self, path, clearing):
+        assert pr_gate.scan([path], guards=clearing).auth_hits == []
+        guards = {**clearing, "auth_paths_always": ["packages/crypto/**"]}
+        result = pr_gate.scan([path], guards=guards)
+        assert result.auth_hits == [path]
+        assert result.held == {path: "scope_guards.auth_paths_always: packages/crypto/**"}
+        assert result.cleared == {} and result.excluded == {}
+
+    def test_wins_over_comment_only_clearing(self):
+        diff = {"src/auth.py": ["# a comment"]}
+        assert pr_gate.scan(["src/auth.py"], diff=diff, guards={}).auth_hits == []
+        guards = {"auth_paths_always": ["src/auth.py"]}
+        assert pr_gate.scan(["src/auth.py"], diff=diff, guards=guards).auth_hits == ["src/auth.py"]
+
+    def test_file_without_auth_token_held(self):
+        guards = {"auth_paths_always": ["src/vault/**"]}
+        result = pr_gate.scan(["src/vault/keys.ts", "src/other.ts"], guards=guards)
+        assert result.auth_hits == ["src/vault/keys.ts"]
+        assert list(result.held) == ["src/vault/keys.ts"]
+
+    def test_gated_files_stay_ci_hits(self):
+        result = pr_gate.scan([".github/workflows/ci.yml"], guards={"auth_paths_always": ["**"]})
+        assert result.ci_hits == [".github/workflows/ci.yml"]
+        assert result.held == {}
+
+    @pytest.mark.parametrize(
+        "guards", [{}, {"auth_paths_always": []}, {"auth_paths_always": None}]
+    )
+    def test_absent_key_changes_nothing(self, guards):
+        result = pr_gate.scan(["packages/crypto/e2e/session.ts", "src/auth.ts"], guards=guards)
+        assert result.auth_hits == ["src/auth.ts"]
+        assert result.cleared == {"packages/crypto/e2e/session.ts": "test file"}
+        assert result.held == {} and result.warnings == []
+
+    @pytest.mark.parametrize("pattern", ["**", "*", "./", "**/*"])
+    def test_match_everything_allowed_and_noted_once(self, pattern):
+        guards = {"auth_paths_always": [pattern, "**"]}
+        result = pr_gate.scan(["README.md", "docs/x.md"], guards=guards)
+        assert result.auth_hits == ["README.md", "docs/x.md"]
+        assert result.warnings == [
+            f"scope_guards.auth_paths_always: {pattern if pattern != './' else '**'} "
+            "matches every file; every changed file is held as auth code"
+        ]
+
+    def test_match_everything_still_refused_for_clearing_keys(self):
+        globs, warnings = path_globs.project_globs({"test_paths": ["**"]}, "test_paths")
+        assert globs == [] and "matches every file" in warnings[0]
+
+    @pytest.mark.parametrize(
+        "pattern, reason",
+        [
+            ("/abs/**", "absolute path"),
+            ("a/../b", "'..' segment"),
+            ("a\\b", "backslash"),
+            ("", "empty"),
+        ],
+    )
+    def test_invalid_glob_warned_like_other_keys(self, pattern, reason):
+        guards = {"auth_paths_always": [pattern]}
+        result = pr_gate.scan(["packages/crypto/e2e/session.ts"], guards=guards)
+        assert result.auth_hits == []
+        assert len(result.warnings) == 1
+        assert result.warnings[0].startswith("scope_guards.auth_paths_always: ignored")
+        assert reason in result.warnings[0]
+
+    def test_not_a_list_warned(self):
+        result = pr_gate.scan(["src/x.ts"], guards={"auth_paths_always": "src/**"})
+        assert result.warnings == ["scope_guards.auth_paths_always is not a list; ignored"]
+
+
+class TestAuthPathsAlwaysCli:
+    def _run(self, monkeypatch, tmp_path, files, base, local=None, as_json=False, verdict=None):
+        """*base* is the base branch's scope_guards; *local* the working tree's config."""
+        from maverick import coord_cli
+
+        monkeypatch.chdir(tmp_path)
+        if local is not None:
+            (tmp_path / ".maverick").mkdir()
+            (tmp_path / ".maverick" / "config.json").write_text(json.dumps(local))
+        monkeypatch.setattr(pr_gate, "pr_base_guards", lambda repo, pr: base)
+        monkeypatch.setattr(pr_gate, "pr_changed_files", lambda repo, pr: files)
+        monkeypatch.setattr(pr_gate, "pr_diff", lambda repo, pr: {})
+        args = argparse.Namespace(repo="o/r", pr="1", security_verdict=verdict, json=as_json)
+        return coord_cli._pr_auth_scan(args)
+
+    def test_held_listed_in_text(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_paths_always": ["packages/crypto/e2e/**"]}
+        files = ["packages/crypto/e2e/session.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base) == 3
+        out = capsys.readouterr().out
+        assert (
+            "held by project config (scope_guards.auth_paths_always: packages/crypto/e2e/**): "
+            "packages/crypto/e2e/session.ts"
+        ) in out
+        assert "  packages/crypto/e2e/session.ts" in out
+
+    def test_json_shape(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_paths_always": ["packages/crypto/e2e/**"]}
+        files = ["packages/crypto/e2e/session.ts", "saas/app/__e2e__/auth.setup.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base, as_json=True) == 3
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "gated",
+            "files_scanned": 2,
+            "gated": ["packages/crypto/e2e/session.ts"],
+            "advisory": [],
+            "held": {
+                "packages/crypto/e2e/session.ts": (
+                    "scope_guards.auth_paths_always: packages/crypto/e2e/**"
+                )
+            },
+            "cleared": {"saas/app/__e2e__/auth.setup.ts": "test file"},
+            "excluded": {},
+            "warnings": [],
+            "guard_config_changed": False,
+        }
+
+    def test_json_notes_match_everything(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_paths_always": ["**"]}
+        assert self._run(monkeypatch, tmp_path, ["README.md"], base, as_json=True) == 3
+        data = json.loads(capsys.readouterr().out)
+        assert data["held"] == {"README.md": "scope_guards.auth_paths_always: **"}
+        assert data["warnings"] == [
+            "scope_guards.auth_paths_always: ** matches every file; "
+            "every changed file is held as auth code"
+        ]
+
+    def test_text_notes_match_everything(self, monkeypatch, tmp_path, capsys):
+        assert self._run(monkeypatch, tmp_path, ["README.md"], {"auth_paths_always": ["**"]}) == 3
+        assert "config warning (base branch): scope_guards.auth_paths_always: ** matches" in (
+            capsys.readouterr().out
+        )
+
+    def test_json_invalid_glob(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_paths_always": ["../x/**"]}
+        assert self._run(monkeypatch, tmp_path, ["README.md"], base, as_json=True) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["warnings"] == ["scope_guards.auth_paths_always: ignored '../x/**' ('..' segment)"]
+
+    def test_json_clean(self, monkeypatch, tmp_path, capsys):
+        assert self._run(monkeypatch, tmp_path, ["README.md"], {}, as_json=True) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["status"] == "clean" and data["gated"] == [] and data["held"] == {}
+
+    def test_json_scan_error(self, monkeypatch, tmp_path, capsys):
+        import subprocess as sp
+
+        from maverick import coord_cli
+
+        def boom(repo, pr):
+            raise sp.CalledProcessError(1, ["gh"], "", "HTTP 500")
+
+        monkeypatch.setattr(pr_gate, "pr_changed_files", boom)
+        args = argparse.Namespace(repo="o/r", pr="1", security_verdict=None, json=True)
+        assert coord_cli._pr_auth_scan(args) == 2
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {"status": "error", "error": "HTTP 500"}
+        assert "auth-scan error: HTTP 500" in captured.err
+
+    def test_json_keys_sorted(self, monkeypatch, tmp_path, capsys):
+        assert self._run(monkeypatch, tmp_path, ["README.md"], {}, as_json=True) == 0
+        keys = list(json.loads(capsys.readouterr().out))
+        assert keys == sorted(keys)
+
+    def test_json_advisory_pass_is_clean_with_advisory_list(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_scan": "advisory", "auth_paths_always": ["src/vault/**"]}
+        files = ["src/vault/keys.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base, as_json=True, verdict="PASS") == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["status"] == "clean" and data["gated"] == []
+        assert data["advisory"] == ["src/vault/keys.ts"]
+        assert list(data["held"]) == ["src/vault/keys.ts"]
+
+    def test_read_from_base_branch_not_pr_head(self, monkeypatch, tmp_path, capsys):
+        """A PR that removes the key is still judged with it; its config edit gates."""
+        base = {"auth_paths_always": ["packages/crypto/e2e/**"]}
+        local = {"scope_guards": {}}
+        files = [".maverick/config.json", "packages/crypto/e2e/session.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base, local=local) == 3
+        out = capsys.readouterr().out
+        assert "held by project config (scope_guards.auth_paths_always" in out
+        assert "  .maverick/config.json" in out
+        assert "this PR changes the guard config" in out
+
+    def test_working_tree_key_ignored(self, monkeypatch, tmp_path):
+        local = {"scope_guards": {"auth_paths_always": ["**"]}}
+        assert self._run(monkeypatch, tmp_path, ["README.md"], {}, local=local) == 0
+
+    def test_advisory_mode_treats_held_as_auth_code(self, monkeypatch, tmp_path, capsys):
+        base = {"auth_scan": "advisory", "auth_paths_always": ["src/vault/**"]}
+        files = ["src/vault/keys.ts"]
+        assert self._run(monkeypatch, tmp_path, files, base, verdict="PASS") == 0
+        assert "  src/vault/keys.ts" in capsys.readouterr().out

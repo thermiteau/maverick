@@ -26,6 +26,11 @@ scan narrows itself (#167):
   ``scope_guards.auth_paths_exclude_paths`` (globs excluded from the match)
   carve out single paths (#176). Each exclusion is reported by glob, apart
   from the built-in clearances, and can never clear a gated file.
+- ``scope_guards.auth_paths_always`` (globs) works the other way (#207): a
+  matching file is held as auth code whatever the token match, the test
+  rules, the comment-only check or the clearing keys say — the way back for
+  code such as ``packages/crypto/e2e/session.ts`` that the built-in ``e2e/``
+  rule would clear.
 - ``scope_guards.auth_scan: "advisory"`` reports auth-path hits without
   gating, but only when the independent security reviewer returned PASS on
   the same diff (``--security-verdict PASS``). CI workflow definitions stay
@@ -107,6 +112,7 @@ def _under_test_e2e_dir(path: str) -> bool:
 #: Per-project glob keys (#176); see :mod:`maverick.path_globs`.
 TEST_PATHS_KEY = "test_paths"
 AUTH_EXCLUDE_PATHS_KEY = "auth_paths_exclude_paths"
+AUTH_ALWAYS_PATHS_KEY = "auth_paths_always"
 
 #: Whole-line comment forms by file extension, for the comment-only check.
 #: Each regex must match the *entire* stripped line, so a line with code
@@ -281,6 +287,9 @@ class ScanResult:
     #: ``scope_guards.<key>: <glob>`` — reported apart from ``cleared``
     #: so every project carve-out of the gate is visible.
     excluded: dict[str, str] = field(default_factory=dict)
+    #: Paths held by ``scope_guards.auth_paths_always``, mapped to
+    #: ``scope_guards.auth_paths_always: <glob>``; each is also in ``auth_hits``.
+    held: dict[str, str] = field(default_factory=dict)
     #: Refused config entries, one line each.
     warnings: list[str] = field(default_factory=list)
 
@@ -305,7 +314,17 @@ def scan(
     )
     test_globs, test_warnings = project_globs(guards, TEST_PATHS_KEY)
     exclude_globs, exclude_warnings = project_globs(guards, AUTH_EXCLUDE_PATHS_KEY)
-    result = ScanResult(warnings=test_warnings + exclude_warnings)
+    always_globs, always_warnings = project_globs(
+        guards, AUTH_ALWAYS_PATHS_KEY, allow_everything=True
+    )
+    result = ScanResult(warnings=test_warnings + exclude_warnings + always_warnings)
+    # Widening only makes the gate stricter, so it is noted, not refused.
+    everything = next((g for g in always_globs if g.everything), None)
+    if everything:
+        result.warnings.append(
+            f"scope_guards.{AUTH_ALWAYS_PATHS_KEY}: {everything.pattern} matches every "
+            "file; every changed file is held as auth code"
+        )
     excluded_by: dict[tuple[str, str], int] = {}
     for path in paths:
         normalized = normalize_path(path)
@@ -314,6 +333,12 @@ def scan(
         # Before any carve-out: no project glob can clear these.
         if normalized.startswith(GATED_PREFIXES) or normalized in GATED_FILES:
             result.ci_hits.append(path)
+            continue
+        # Before every clearing rule: this key only ever widens the gate.
+        always = first_match(normalized, always_globs)
+        if always:
+            result.held[path] = f"scope_guards.{AUTH_ALWAYS_PATHS_KEY}: {always.pattern}"
+            result.auth_hits.append(path)
             continue
         matched = _path_tokens(normalized) & tokens
         if not matched:
