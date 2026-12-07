@@ -11,7 +11,12 @@ under ``.maverick/worktrees/`` whose branch names the issue), never into the
 caller's working directory: the coordinator's checkout gains no scope. An
 issue that is authorized but has no worktree yet is reported as
 ``verified``; its story agent records the grant in its own worktree with the
-single form when it starts.
+single form when it starts. Worktrees are matched by issue number, so
+nothing is written unless the checkout's ``origin`` is the repository named.
+
+The batch does not identify its caller, and neither does the single form:
+a grant requires the authorization on the GitHub issue, which only a person
+adds.
 """
 
 from __future__ import annotations
@@ -35,7 +40,17 @@ ERROR = "error"
 #: Statuses that count as success for the exit code.
 OK_STATUSES = frozenset({GRANTED, VERIFIED})
 
-_BRANCH_ISSUE_RE = re.compile(r"(?:issue-)?(\d+)(?:-|$)")
+#: Highest issue number accepted in ``--issues``.
+MAX_ISSUE_NUMBER = 9_999_999
+
+_BRANCH_ISSUE_RE = re.compile(r"(?:issue-)?([0-9]+)(?:-|$)")
+_ISSUE_TOKEN_RE = re.compile(r"#?([0-9]{1,7})")
+#: owner/name straight after the host of an SSH (``git@host:o/n.git``,
+#: ``ssh://git@host/o/n``) or HTTPS remote URL. Local paths do not match.
+_REMOTE_REPO_RE = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?[^/\s]+/|[^@/\s]+@[^:/\s]+:)"
+    r"([^/:\s]+)/([^/\s]+?)(?:\.git)?/?$"
+)
 
 
 class BatchRequestError(ValueError):
@@ -45,18 +60,21 @@ class BatchRequestError(ValueError):
 def parse_issue_list(values: list[str]) -> list[int]:
     """Parse ``--issues`` values (comma-separated, repeatable) in order.
 
-    Rejects anything that is not a positive integer. Duplicates are kept
-    here; :func:`normalise_issues` removes them.
+    Accepts ASCII digits only, optionally prefixed ``#``, from 1 to
+    :data:`MAX_ISSUE_NUMBER`. Duplicates are kept here;
+    :func:`normalise_issues` removes them.
     """
     issues: list[int] = []
     for value in values:
         for part in value.split(","):
-            token = part.strip().lstrip("#")
-            if not token.isdigit() or int(token) <= 0:
+            m = _ISSUE_TOKEN_RE.fullmatch(part.strip())
+            number = int(m.group(1)) if m else 0
+            if not 1 <= number <= MAX_ISSUE_NUMBER:
                 raise BatchRequestError(
-                    f"invalid issue number {part.strip()!r} in --issues"
+                    f"invalid issue number {part.strip()!r} in --issues: "
+                    f"expected a whole number from 1 to {MAX_ISSUE_NUMBER:,}"
                 )
-            issues.append(int(token))
+            issues.append(number)
     return issues
 
 
@@ -95,6 +113,35 @@ def select_open_issues(
     return [int(row["number"]) for row in rows]
 
 
+def _repo_from_remote_url(url: str) -> str | None:
+    m = _REMOTE_REPO_RE.search(url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+def checkout_repo() -> str | None:
+    """``owner/name`` of the current checkout, or ``None`` if unknown.
+
+    Parsed locally from the ``origin`` remote URL; falls back to ``gh repo
+    view`` only when that cannot be read or parsed.
+    """
+    try:
+        url = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        parsed = _repo_from_remote_url(url)
+        if parsed:
+            return parsed
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    try:
+        out = coordinator._gh("repo", "view", "--json", "nameWithOwner")
+        name = json.loads(out).get("nameWithOwner")
+        return str(name) if name else None
+    except (subprocess.CalledProcessError, OSError, ValueError, AttributeError):
+        return None
+
+
 def _story_worktrees(issues: list[int]) -> dict[int, list[Path]]:
     """Map each issue to the story worktrees whose branch names it."""
     from maverick import worktree
@@ -128,6 +175,7 @@ def _one(
     scope: str,
     trees: list[Path],
     env: dict[str, str] | None,
+    elsewhere: str | None = None,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {"issue": issue, "status": ERROR, "worktree": None}
     try:
@@ -152,11 +200,12 @@ def _one(
         row.update(status=GRANTED, worktree=str(trees[0]))
     else:
         row["status"] = VERIFIED
-        row["reason"] = (
-            f"{len(trees)} story worktrees match; none written"
-            if trees
-            else "no story worktree yet; its agent records the grant"
-        )
+        if elsewhere:
+            row["reason"] = elsewhere
+        elif trees:
+            row["reason"] = f"{len(trees)} story worktrees match; none written"
+        else:
+            row["reason"] = "no story worktree yet; its agent records the grant"
     coordinator.mirror_grant(repo, issue, scopes, env=env)
     return row
 
@@ -170,8 +219,15 @@ def authorize_batch(
     """Verify and grant *scope* for each issue; one failure never stops the rest."""
     scope = scope.strip().lower()
     issues = normalise_issues(issues)
-    trees = _story_worktrees(issues)
-    results = [_one(repo, n, scope, trees.get(n, []), env) for n in issues]
+    here = checkout_repo()
+    # Worktrees are matched by issue number alone, so a grant may only be
+    # written when this checkout is the repository the issues were verified in.
+    same_repo = here is not None and here.lower() == repo.lower()
+    trees = _story_worktrees(issues) if same_repo else {}
+    elsewhere = None if same_repo else f"this checkout is not {repo}"
+    results = [
+        _one(repo, n, scope, trees.get(n, []), env, elsewhere) for n in issues
+    ]
     ok = sum(1 for r in results if r["status"] in OK_STATUSES)
     outcome = "all" if ok == len(results) else ("none" if ok == 0 else "partial")
     return {"repo": repo, "scope": scope, "outcome": outcome, "results": results}

@@ -168,21 +168,29 @@ uv run maverick coord authorize <repo> --label ci --milestone "Backlog run 3" in
 
 Each issue is verified exactly as the single form verifies it: the
 `maverick-authorize-<scope>` label or a `Maverick-Authorize: <scope>`
-body line, which only a human adds. The batch never grants what the
-single form would refuse, and the coordinator's own checkout gains no
-scope.
+body line. Neither form identifies its caller; the rule is that a grant
+requires that authorization on the GitHub issue, which only a person
+adds. The batch never grants what the single form would refuse, and the
+coordinator's own checkout gains no scope. Run it from a checkout of
+`<repo>`: grants are written only when the checkout's `origin` is
+`<repo>`; otherwise every authorized issue is reported `verified` with
+the reason "this checkout is not `<repo>`".
 
 | Status | Meaning |
 | --- | --- |
 | `granted` | Authorized on the issue; the grant was written into that issue's own story worktree (`.maverick/worktrees/`, branch naming the issue). |
-| `verified` | Authorized, but no single story worktree exists yet; the story agent records the grant in its worktree with the single form when it starts. |
+| `verified` | Authorized, but nothing was written: no single story worktree exists yet, or the checkout is not `<repo>`. The story agent records the grant in its worktree with the single form when it starts. |
 | `not_authorized` | The issue lacks the label and the body line. Do not hand it to a story agent as infrastructure work: ask a human to authorize it, or park it. |
 | `error` | GitHub could not be read for that issue; retry it on its own. |
 
-Exit codes: `0` every issue granted or verified, `3` some did and some
-did not, `2` none did, `1` invalid request (bad issue number, more than
-50 distinct issues, nothing selected). One issue's failure never stops
-the rest.
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every issue granted or verified |
+| `2` | Usage error or invalid request, nothing checked (bad issue number, more than 50 distinct issues, nothing selected), as for any other command |
+| `3` | Some issues granted or verified, some not |
+| `4` | No issue granted or verified |
+
+One issue's failure never stops the rest.
 
 ## Rules
 

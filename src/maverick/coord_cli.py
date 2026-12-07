@@ -145,8 +145,10 @@ def _coord_release_all(args: argparse.Namespace) -> int:
 
 
 #: ``coord authorize`` batch exit codes: 0 every issue granted or verified,
-#: 1 invalid request (nothing checked), 2 none, 3 some but not all.
-_BATCH_EXIT = {"all": 0, "none": 2, "partial": 3}
+#: 2 usage error or invalid request (nothing checked, as argparse), 3 some
+#: but not all, 4 none.
+_BATCH_EXIT = {"all": 0, "partial": 3, "none": 4}
+_USAGE_EXIT = 2
 
 
 def _coord_authorize(args: argparse.Namespace) -> int:
@@ -161,7 +163,7 @@ def _coord_authorize(args: argparse.Namespace) -> int:
                 "<repo> <scope>, not an issue number",
                 file=sys.stderr,
             )
-            return 1
+            return _USAGE_EXIT
         return _coord_authorize_batch(args, args.targets[0])
     if len(args.targets) != 2:
         args._parser.error("expected <repo> <issue> <scope>")
@@ -188,7 +190,7 @@ def _coord_authorize_batch(args: argparse.Namespace, scope: str) -> int:
         report = ab.authorize_batch(args.repo, issues, scope)
     except ab.BatchRequestError as e:
         print(f"authorize: {e}", file=sys.stderr)
-        return 1
+        return _USAGE_EXIT
     if args.json:
         _json_print(report)
     else:
@@ -845,8 +847,8 @@ def build_subparsers(subparsers: argparse._SubParsersAction) -> None:
             "Batch form: <repo> --issues N,N,N <scope> (or --label/--milestone) "
             "verifies each issue the same way, writes each grant only into "
             "that issue's own story worktree, and reports the rest; exits 0 "
-            "when every issue passed, 3 when some did, 2 when none did, 1 on "
-            "an invalid request."
+            "when every issue passed, 3 when some did, 4 when none did, 2 on "
+            "a usage error or invalid request."
         ),
     )
     p.add_argument("repo")

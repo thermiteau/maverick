@@ -76,6 +76,7 @@ def project(tmp_path, monkeypatch):
         worktree.Worktree(path=trees[900], branch="feat/900-unrelated", head="d"),
     ]
     monkeypatch.setattr(worktree, "list_worktrees", lambda: listing)
+    monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "o/r")
     return trees
 
 
@@ -151,10 +152,10 @@ class TestMixed:
         assert not (project[808] / AUTH_REL).exists()
         assert fake.mirrored == [(791, ["infra"])]
 
-    def test_none_authorized_exits_2(self, project, github):
+    def test_none_authorized_exits_4(self, project, github):
         github({791: UNAUTHORIZED, 808: UNAUTHORIZED})
         rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791,808", "infra"))
-        assert rc == 2
+        assert rc == 4
 
 
 class TestGitHubErrors:
@@ -198,15 +199,17 @@ class TestBounds:
         fake = github({})
         too_many = ",".join(str(n) for n in range(1, authorize_batch.MAX_BATCH_ISSUES + 2))
         rc = coord_cli._coord_authorize(_parse("o/r", "--issues", too_many, "infra"))
-        assert rc == 1
+        assert rc == 2
         assert "at most 50" in capsys.readouterr().err
         assert fake.calls == {}
 
-    @pytest.mark.parametrize("bad", ["0", "-3", "abc", "1,,2", "12.5"])
+    @pytest.mark.parametrize(
+        "bad", ["0", "-3", "abc", "1,,2", "12.5", "\u00b2", "\u0663", "10000000"]
+    )
     def test_invalid_issue_numbers_are_refused(self, project, github, capsys, bad):
         fake = github({})
         rc = coord_cli._coord_authorize(_parse("o/r", f"--issues={bad}", "infra"))
-        assert rc == 1
+        assert rc == 2
         assert "invalid issue number" in capsys.readouterr().err
         assert fake.calls == {}
 
@@ -215,15 +218,16 @@ class TestBounds:
         rc = coord_cli._coord_authorize(
             _parse("o/r", "42", "infra", "--issues", "791")
         )
-        assert rc == 1
+        assert rc == 2
         assert fake.calls == {}
 
 
-class TestSelfGrantRefusal:
-    """#788: a story agent cannot grant itself a scope its issue never
-    authorized. The batch form must refuse exactly where the single form does."""
+class TestUnauthorizedIssueRefusal:
+    """#788: neither form identifies its caller. A grant requires the
+    authorization on the GitHub issue, which only a person adds, so an issue
+    without it is refused by the batch form exactly as by the single form."""
 
-    def test_story_agent_in_its_worktree_is_refused_by_both_forms(
+    def test_unauthorized_issue_is_refused_by_both_forms(
         self, project, github, monkeypatch
     ):
         github({791: UNAUTHORIZED})
@@ -233,7 +237,7 @@ class TestSelfGrantRefusal:
         batch = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
 
         assert single == 2
-        assert batch == 2
+        assert batch == 4
         assert not (project[791] / AUTH_REL).exists()
 
     def test_batch_uses_the_single_form_verification(self, project, github, monkeypatch):
@@ -252,7 +256,7 @@ class TestSelfGrantRefusal:
     def test_label_for_another_scope_does_not_grant(self, project, github):
         github({791: {"labels": ["maverick-authorize-deps"], "body": ""}})
         rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
-        assert rc == 2
+        assert rc == 4
         assert not (project[791] / AUTH_REL).exists()
 
 
@@ -304,7 +308,7 @@ class TestSelection:
     def test_empty_selection_is_refused(self, project, github, capsys):
         github({}).open_issues = []
         rc = coord_cli._coord_authorize(_parse("o/r", "--label", "ci", "infra"))
-        assert rc == 1
+        assert rc == 2
         assert "no issues selected" in capsys.readouterr().err
 
     def test_listing_failure_is_refused(self, project, monkeypatch, capsys):
@@ -313,7 +317,7 @@ class TestSelection:
 
         monkeypatch.setattr(coordinator, "_gh", boom)
         rc = coord_cli._coord_authorize(_parse("o/r", "--milestone", "X", "infra"))
-        assert rc == 1
+        assert rc == 2
         assert "no such milestone" in capsys.readouterr().err
 
 
@@ -346,3 +350,157 @@ class TestSingleFormUnchanged:
         with pytest.raises(SystemExit) as exc:
             coord_cli._coord_authorize(_parse("o/r", "42"))
         assert exc.value.code == 2
+
+
+class TestCheckoutRepository:
+    """Worktrees are matched by issue number, so a grant is written only when
+    the checkout is the repository the issues were verified in."""
+
+    def test_matching_repository_case_insensitive_writes(
+        self, project, github, monkeypatch
+    ):
+        github({791: LABELLED})
+        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "O/R")
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
+        assert rc == 0
+        assert _grant(project[791])["issue"] == 791
+
+    @pytest.mark.parametrize("here", ["other/repo", None])
+    def test_other_or_unknown_repository_writes_nothing(
+        self, project, github, monkeypatch, capsys, here
+    ):
+        fake = github({791: LABELLED, 808: UNAUTHORIZED})
+        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: here)
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "791,808", "infra", "--json")
+        )
+        assert rc == 3
+        results = json.loads(capsys.readouterr().out)["results"]
+        assert results[0] == {
+            "issue": 791,
+            "status": "verified",
+            "worktree": None,
+            "reason": "this checkout is not o/r",
+        }
+        assert results[1]["status"] == "not_authorized"
+        assert not (project[791] / AUTH_REL).exists()
+        assert fake.mirrored == [(791, ["infra"])]
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "git@github.com:Owner/Name.git\n",
+            "ssh://git@github.com/Owner/Name.git",
+            "https://github.com/Owner/Name",
+            "https://github.com/Owner/Name.git/",
+            "https://token@github.com/Owner/Name.git",
+        ],
+    )
+    def test_remote_url_forms(self, monkeypatch, url):
+        def fake_run(cmd, **kwargs):
+            assert cmd == ["git", "remote", "get-url", "origin"]
+            return subprocess.CompletedProcess(cmd, 0, stdout=url)
+
+        monkeypatch.setattr(authorize_batch.subprocess, "run", fake_run)
+        monkeypatch.setattr(
+            coordinator, "_gh", lambda *a, **k: pytest.fail("no gh fallback")
+        )
+        assert authorize_batch.checkout_repo() == "Owner/Name"
+
+    def test_falls_back_to_gh_without_origin(self, monkeypatch):
+        def no_origin(cmd, **kwargs):
+            raise subprocess.CalledProcessError(2, cmd)
+
+        monkeypatch.setattr(authorize_batch.subprocess, "run", no_origin)
+        monkeypatch.setattr(
+            coordinator, "_gh", lambda *a, **k: json.dumps({"nameWithOwner": "o/r"})
+        )
+        assert authorize_batch.checkout_repo() == "o/r"
+
+    def test_undeterminable_is_none(self, monkeypatch):
+        monkeypatch.setattr(
+            authorize_batch.subprocess,
+            "run",
+            lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, stdout="/srv/x\n"),
+        )
+
+        def gh_fails(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, ["gh"], stderr="not a repo")
+
+        monkeypatch.setattr(coordinator, "_gh", gh_fails)
+        assert authorize_batch.checkout_repo() is None
+
+
+class TestWorktreeMatcher:
+    @pytest.fixture
+    def trees(self, tmp_path, monkeypatch):
+        root = tmp_path / ".maverick" / "worktrees"
+
+        def install(*pairs: tuple[str, str]) -> None:
+            listing = [
+                worktree.Worktree(path=Path(path), branch=branch, head="x")
+                for path, branch in pairs
+            ]
+            monkeypatch.setattr(worktree, "list_worktrees", lambda: listing)
+
+        return root, install
+
+    def test_prefix_collisions_do_not_match(self, trees):
+        root, install = trees
+        install(
+            (str(root / "feat__170-x"), "feat/170-x"),
+            (str(root / "feat__1717-x"), "feat/1717-x"),
+        )
+        found = authorize_batch._story_worktrees([17, 170])
+        assert found == {170: [root / "feat__170-x"]}
+
+    def test_issue_dash_branch_form(self, trees):
+        root, install = trees
+        install((str(root / "issue-42"), "issue-42"), (str(root / "a"), "fix/issue-43-y"))
+        assert authorize_batch._story_worktrees([42, 43]) == {
+            42: [root / "issue-42"],
+            43: [root / "a"],
+        }
+
+    def test_checkout_outside_the_worktrees_directory_is_excluded(self, trees, tmp_path):
+        root, install = trees
+        install(
+            (str(tmp_path), "feat/42-main-checkout"),
+            (str(tmp_path / "elsewhere" / "wt"), "feat/42-elsewhere"),
+            (str(root / "detached"), ""),
+        )
+        assert authorize_batch._story_worktrees([42]) == {}
+
+    def test_two_worktrees_for_one_issue_write_nothing(
+        self, trees, github, monkeypatch, capsys
+    ):
+        root, install = trees
+        a, b = root / "feat__42-a", root / "fix__42-b"
+        a.mkdir(parents=True)
+        b.mkdir(parents=True)
+        install((str(a), "feat/42-a"), (str(b), "fix/42-b"))
+        monkeypatch.setattr(authorize_batch, "checkout_repo", lambda: "o/r")
+        github({42: LABELLED})
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "42", "infra", "--json"))
+        assert rc == 0
+        (row,) = json.loads(capsys.readouterr().out)["results"]
+        assert row["status"] == "verified"
+        assert row["reason"] == "2 story worktrees match; none written"
+        assert not (a / AUTH_REL).exists() and not (b / AUTH_REL).exists()
+
+    def test_git_failure_matches_nothing(self, monkeypatch):
+        def boom():
+            raise subprocess.CalledProcessError(128, ["git"])
+
+        monkeypatch.setattr(worktree, "list_worktrees", boom)
+        assert authorize_batch._story_worktrees([42]) == {}
+
+
+class TestRecordGrant:
+    def test_non_object_grant_file_is_overwritten(self, tmp_path):
+        path = tmp_path / AUTH_REL
+        path.parent.mkdir(parents=True)
+        path.write_text("[1, 2]")
+        auth = coordinator.record_grant(path, "o/r", 42, "infra")
+        assert auth["scopes"] == ["infra"]
+        assert json.loads(path.read_text())["issue"] == 42

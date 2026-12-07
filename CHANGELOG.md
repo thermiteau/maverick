@@ -14,12 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and/or repeated; `--label` and `--milestone` select open issues) verifies each
   issue exactly as the single-issue form does, through the same function, and
   writes each grant only into that issue's own story worktree, never the
-  caller's checkout. Issues that lack the authorization or fail to verify are
+  caller's checkout, and only when the checkout's `origin` is `<repo>`
+  (otherwise authorized issues are reported `verified` and nothing is
+  written). Issues that lack the authorization or fail to verify are
   reported rather than failing the batch; one GitHub error does not stop the
   rest. Output is a table or `--json`; exit 0 when every issue passed, 3 when
-  some did, 2 when none did, 1 for an invalid request. At most 50 distinct
-  issues per call; duplicates are checked once. The single-issue form is
-  unchanged.
+  some did, 4 when none did, 2 for a usage error or invalid request. At most
+  50 distinct issues per call, numbers 1 to 9,999,999; duplicates are checked
+  once. The single-issue form is unchanged except that an existing grant file
+  holding valid JSON that is not an object is now overwritten instead of
+  crashing the command.
 
 ## [5.4.0] - 2026-12-07
 
