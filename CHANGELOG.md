@@ -30,6 +30,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An infra grant counts only in the worktree it was verified for** (#204).
+  The scope guard used to honour any `infra` grant in the working
+  directory's `.maverick/session-auth.json`, whichever repository and issue
+  it recorded. It now honours it only when its `repo` (`owner/name`, host
+  ignored, case-insensitive) is the checkout's `origin` and its `issue` is
+  the issue the worktree is for: the number its branch names (`feat/42-x`,
+  `issue-42`), or, when the branch names none, its directory under
+  `.maverick/worktrees/`. A mismatch or a value that cannot be read (no
+  `origin`, a branch naming no issue) ignores the grant, and the ask or
+  denial names the mismatch. Grants written by either form of
+  `maverick coord authorize` in the story's own worktree keep working, and
+  every grant written so far records both fields; one lacking a field is
+  checked on the field it has. The look-ups are local `git` calls, made
+  once per hook run and only when an infrastructure rule hits and a grant
+  exists. The branch-to-issue rule and remote-URL parsing the batch form
+  uses now live in `maverick.repo_identity`, shared with the guard.
+- **The scope guard enforces an agent's `writable_paths`** (#206). A Write,
+  Edit or NotebookEdit by a subagent whose Maverick agent config declares
+  `writable_paths` (the issue analyst and planner: `.maverick/tmp/*`) is
+  denied when its target, resolved against the working directory after
+  `..` and symlinks, lies outside those globs relative to the checkout,
+  in every mode and with a reason saying where it may write. The guard
+  reads the declaration from the agent's own `config.py` in the installed
+  package, only when a subagent writes, so hook start-up is unchanged. The
+  main session, an agent with no `writable_paths` and a call with no agent
+  type are unaffected. Their Bash writes are still confined only by their
+  prompts, and Kiro has no agent type in its hook input.
+- **`watch 'git push origin main'` reaches the git and `gh` rules.** `watch`
+  hands its words to `sh -c`, so without `-x`/`--exec` they are now joined
+  and read as a nested script, as `bash -c` is. `watch -n 5 git status` and
+  `watch 'git status'` stay allowed.
+- **An environment assignment anywhere before a reader is not a plain
+  read.** The exemption that lets `cat`, `less` and the like name the
+  session-auth or guard-config file checked only the first word for an
+  assignment, so `env LESSOPEN=… less <file>` and `timeout 5 env X=y cat
+  <file>` passed; now any assignment in the peeled prefix counts. `env cat
+  <file>` and `timeout 5 cat <file>` stay plain reads. A wrapper is still
+  recognised by its name, so a local script called `./timeout` is read as
+  the wrapper: deliberate evasion, outside the guard's threat model.
 - **The scope guard judges a commit or push in the directory git runs in**
   (#195). After `cd`, `pushd` or `git -C` with a literal path it reads that
   checkout's branch, so `cd app && git commit` on a feature branch is no
@@ -74,11 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--body-file`; a stdin heredoc is no substitute, because worktree-isolated
   agents have long heredocs refused. Both agents now declare
   `writable_paths: [".maverick/tmp/*"]` (new `AgentConfig` field). On Claude
-  Code this gives them the Write tool for any path, confined to
-  `.maverick/tmp/` only by their prompts: they can create or overwrite any
-  file (as they already could with Bash); Edit and NotebookEdit stay denied.
-  Scope-guard enforcement is #206. On Kiro the `fs_write` deny rule
-  excludes the globs. A registry test fails when any agent's
+  Code this gives them the Write tool, which the scope guard confines to
+  those globs (#206, below); their Bash writes are confined only by their
+  prompts. Edit and NotebookEdit stay denied. On Kiro the `fs_write` deny
+  rule excludes the globs (unverified on a running Kiro). A registry test fails when any agent's
   prompt, or a skill preloaded into it, tells it to use a tool its
   frontmatter denies.
 - **The test-run eval graders recognise wrapped test commands** (#198).

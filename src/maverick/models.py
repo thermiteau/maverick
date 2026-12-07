@@ -117,11 +117,13 @@ class AgentConfig:
     # Globs (relative to the checkout) a read-only agent must create files
     # under: the artefact bodies it posts with `maverick issue comment post
     # --body-file` (#191; long heredocs are refused in worktree-isolated
-    # agents, so a file is the only way). It widens the agent. On Claude Code
-    # it is enforced only by the prompt: frontmatter cannot path-scope Write,
-    # so the agent can create or overwrite any file (it already has Bash);
-    # Edit and NotebookEdit stay denied. Kiro excludes the globs from its
-    # fs_write deny rule. Scope-guard enforcement on Claude Code: #206.
+    # agents, so a file is the only way). It widens the agent. Frontmatter
+    # cannot path-scope Write, so on Claude Code the agent keeps Write for any
+    # path and the scope guard denies a write outside the globs, seeing which
+    # subagent makes it (runtime_hooks/agent_writes.py, #206); Edit and
+    # NotebookEdit stay denied. Its Bash writes are confined only by the
+    # prompt. Kiro excludes the globs from its fs_write deny rule (unverified
+    # on a running Kiro).
     writable_paths: list[str] = field(default_factory=list)
     extra_context: dict[str, str] = field(default_factory=dict)
 
