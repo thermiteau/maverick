@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-07
+
 ### Added
 
 - **`scope_guards.autonomous_infra` lets the scope guard allow workflow
@@ -888,7 +890,8 @@ First major release. The workflow shape changes substantially: every Maverick ac
 - AWS infrastructure provisioning support
 - Enforcement chain: best-practice skill → project skill → local verification → CI pipeline → agent review → human review
 
-[Unreleased]: https://github.com/thermiteau/maverick/compare/v5.4.0...HEAD
+[Unreleased]: https://github.com/thermiteau/maverick/compare/v5.5.0...HEAD
+[5.5.0]: https://github.com/thermiteau/maverick/compare/v5.4.0...v5.5.0
 [5.4.0]: https://github.com/thermiteau/maverick/compare/v5.3.1...v5.4.0
 [5.3.1]: https://github.com/thermiteau/maverick/compare/v5.2.5...v5.3.1
 [5.3.0]: https://github.com/thermiteau/maverick/compare/v5.2.5...v5.3.0

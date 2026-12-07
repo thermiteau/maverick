@@ -216,4 +216,4 @@ One issue's failure never stops the rest.
   entire epic when you only intend to work on one wave blocks other
   instances unnecessarily.
 
-<!-- maverick-plugin-version: 5.4.1-dev -->
+<!-- maverick-plugin-version: 5.5.0 -->
