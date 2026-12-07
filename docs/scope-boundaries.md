@@ -66,7 +66,7 @@ The policy layer (the `mav-scope-boundaries` skill) is backed by a
 | Scope-guard hook (`PreToolUse`) | Destructive git ops, commits/pushes on protected branches, infrastructure-path edits, production-pattern commands. Rule hits **ask** the user in interactive sessions (that is the session consent the policy requires) and are **denied** in autonomous runs — a call is autonomous when `MAVERICK_AUTONOMOUS=1` is set (workers set it) or when a subagent makes it. Holding a coordination claim does not make a session autonomous, so a coordinator session with a user present still asks. Any other unattended entry point (a headless `claude -p`, cron, CI) must set `MAVERICK_AUTONOMOUS=1`. Shell commands are parsed, so only real write targets count: `2>/dev/null` is not a write, and a path inside a `grep` pattern or a `--body` is not a target. Commands whose targets parsing cannot see (`cd`, variables in a target, `xargs`, `find -exec`, `timeout`) fall back to the conservative substring check, and `bash -c`/`eval` scripts are parsed too. The session-auth and guard-config files are matched by name anywhere in a command that is not a plain read. `git branch -D` is allowed when no commits would be lost. Production patterns are denied in every mode — no consent carve-out. |
 | Verified authorization (`maverick coord authorize`) | Infrastructure edits in autonomous runs are permitted only when the GitHub issue itself carries the `maverick-authorize-infra` label or a `Maverick-Authorize: infra` body line. The CLI verifies the issue and records the grant; the hook blocks any other write to the authorization file, so an agent cannot self-grant. |
 | Permission deny rules | `maverick init` writes baseline deny rules (force-push, workflow-file edits) into the project's `.claude/settings.json` — a second layer that holds even if hooks are disabled. |
-| Auth-path merge gate (`maverick pr auth-scan`) | No autonomous auto-merge of a PR that touches authentication surfaces or CI workflow definitions, regardless of the code-review verdict. A hit ejects to human review. Test files (including `e2e/` and `__e2e__/` directories), paths a project excludes by glob (each listed in the output), and flagged files whose changed lines are all whole-line comments or blank are cleared. A PR that changes `.maverick/config.json` always gates, because that file tunes the guards. |
+| Auth-path merge gate (`maverick pr auth-scan`) | No autonomous auto-merge of a PR that touches authentication surfaces or CI workflow definitions, regardless of the code-review verdict. A hit ejects to human review. Test files (including `__e2e__/` directories, and `e2e/` outside a source tree), paths a project excludes by glob (each listed in the output), and flagged files whose changed lines are all whole-line comments or blank are cleared. A PR that changes `.maverick/config.json` always gates, because that file tunes the guards. |
 | SessionEnd release + lease expiry | Coordination claims are released on every exit path; a dead machine's claim expires within minutes and another instance can take over cleanly. |
 
 ### Tuning the guards per project
@@ -82,28 +82,45 @@ config source the agent cannot forge, which local git refs are not. The scope gu
 | --- | --- |
 | `auth_paths` | Extra tokens the auth-path merge gate treats as sensitive. |
 | `auth_paths_exclude` | Built-in tokens the project uses in a non-auth sense, such as `"roles"` for a job-role catalogue or `"credentials"` for professional credentials. |
-| `test_paths` | Extra globs the auth-path merge gate treats as test code, for test layouts the built-in rules miss, such as `["playwright/**"]`. |
+| `test_paths` | Extra globs the auth-path merge gate treats as test code, for test layouts the built-in rules miss, such as `["saas/app/playwright/**"]`. |
 | `auth_paths_exclude_paths` | Globs for single files or directories whose auth-token match is unrelated to access control, when the token itself also names real auth code. For example `["iac/src/lib/permissions-policy.ts"]` for the HTTP `Permissions-Policy` header, while `src/permissions/` stays gated. |
 | `auth_scan` | `"advisory"` reports auth-path hits without gating, but only when the independent security reviewer returned PASS on the same diff (`maverick pr auth-scan --security-verdict PASS`). CI workflow definitions always gate. |
 | `protected_branches`, `production_patterns` | As before: branches no commit or push may target, and production markers that are denied in every mode. |
 
 The auth scan already treats as test code any code file (by extension, so
-not `.json` or `.yml`) under a `tests/`, `test/`, `__tests__/`, `e2e/` or
+not `.json` or `.yml`) under a `tests/`, `test/`, `__tests__/` or
 `__e2e__/` directory, plus `*.test.<ext>`, `*.spec.<ext>` and `*_test.go`.
-That covers Playwright setup projects such as `saas/app/__e2e__/auth.setup.ts`;
-a `*.setup.ts` or `*.teardown.ts` outside a test directory is ordinary code
-and is scanned.
+A plain `e2e/` directory counts as test code only when no directory above
+it is named `src`, `lib`, `app`, `pkg`, `internal` or `source`, because
+"e2e" also means end-to-end encryption. So `e2e/…`, `apps/web/e2e/…` and
+`packages/x/e2e/…` are test code, and `src/e2e/…`, `app/e2e/…`,
+`lib/e2e/…` and `saas/app/src/e2e/…` are scanned (clear them with
+`test_paths` if they are tests). That covers Playwright setup projects
+such as `saas/app/__e2e__/auth.setup.ts`; a `*.setup.ts` or `*.teardown.ts`
+outside a test directory is ordinary code and is scanned.
 
 The two glob keys are matched against the repository-relative path, whole
 and case-sensitive. `*` and `?` match within one directory; a `**` segment
 matches zero or more directories (`iac/**/policy.ts` matches
 `iac/policy.ts` and `iac/a/b/policy.ts`); a trailing `**` or `/` matches
-everything below a directory. Other characters, `[` included, are literal.
-Each entry must be a string of at most 200 characters, and at most 100
-entries are read per key. An entry that is absolute (`/…`, `~…`, `C:…`),
-uses `\`, has a `..` segment, or would match every file (`*`, `**`, `**/*`,
-`./`) is ignored with a warning in the scan output, so a typo narrows
-nothing rather than switching the gate off. A glob never clears CI workflow
+one or more levels below a directory. Other characters, `[` included, are
+literal. Matching is segment by segment without regular expressions, so no
+pattern can make the scan slow.
+
+**Refused** (ignored, with a warning in the scan output, so a typo narrows
+nothing rather than switching the gate off): an entry that is not a string,
+is empty, is longer than 200 characters, is absolute (`/…`, `~…`, `C:…`),
+uses `\`, has a `..` segment, or has only wildcard segments, meaning each
+segment is `**` or made only of `*` and `?` (`*`, `**`, `**/*`, `**/?*`,
+`*/?*`, `./`). Only the first 100 entries per key are read.
+
+**Accepted with a warning** on every scan, giving the number of files the
+glob excluded in that PR: a wide glob, one with no literal directory segment
+(`**/*.ts`, `*.*`, `**/auth.ts`) or whose only literal directory is the
+first segment, followed only by wildcard segments (`src/**`,
+`src/**/*.ts`, `iac/`).
+
+A glob never clears CI workflow
 definitions or `.maverick/config.json`. Every file a glob excludes is listed
 in the scan output as `excluded by project config (scope_guards.<key>:
 <glob>)`, apart from the built-in test and comment-only clearances. A pull
@@ -113,7 +130,7 @@ config, and the change to `.maverick/config.json` holds the PR for a human.
 ```json
 {
   "scope_guards": {
-    "test_paths": ["playwright/**"],
+    "test_paths": ["saas/app/playwright/**"],
     "auth_paths_exclude_paths": ["iac/src/lib/permissions-policy.ts"]
   }
 }

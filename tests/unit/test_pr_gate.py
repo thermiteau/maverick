@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import pytest
 
-from maverick import pr_gate
+from maverick import path_globs, pr_gate
 
 
 class TestScanPaths:
@@ -263,7 +264,12 @@ class TestBuiltInTestRecognition:
         [
             "saas/app/__e2e__/auth.setup.ts",
             "saas/app/__e2e__/session.teardown.ts",
+            "saas/app/src/__e2e__/auth.setup.ts",
             "e2e/login.ts",
+            "e2e/auth.setup.ts",
+            "apps/web/e2e/auth.setup.ts",
+            "packages/x/e2e/session.ts",
+            "tests/e2e/login.ts",
             "web/e2e/flows/permissions-page.tsx",
             "tests/auth.setup.ts",
         ],
@@ -280,6 +286,25 @@ class TestBuiltInTestRecognition:
     )
     def test_setup_file_outside_test_directory_still_scanned(self, path):
         assert pr_gate.scan([path]).auth_hits == [path]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            # "e2e" as end-to-end encryption inside a source tree.
+            "src/crypto/e2e/session.ts",
+            "lib/e2e/session.py",
+            "src/e2e/auth.ts",
+            "app/e2e/login.ts",
+            "saas/app/src/e2e/auth.setup.ts",
+            "pkg/e2e/oauth/client.go",
+        ],
+    )
+    def test_e2e_inside_source_tree_still_scanned(self, path):
+        assert pr_gate.scan([path]).auth_hits == [path]
+
+    def test_e2e_inside_source_tree_clearable_by_test_paths(self):
+        result = pr_gate.scan(["src/e2e/auth.ts"], guards={"test_paths": ["src/e2e/auth.ts"]})
+        assert result.excluded == {"src/e2e/auth.ts": "scope_guards.test_paths: src/e2e/auth.ts"}
 
 
 class TestProjectGlobs:
@@ -348,12 +373,65 @@ class TestProjectGlobs:
             ("Src/auth.ts", "src/auth.ts", False),
             ("./src/auth.ts", "src/auth.ts", True),
             ("src/auth.ts", "lib/src/auth.ts", False),
+            ("a/***/b.ts", "a/x/b.ts", True),
+            ("a/**/**/b.ts", "a/b.ts", True),
+            ("src/a**b.ts", "src/axyb.ts", True),
+            ("src/a**b.ts", "src/a/b.ts", False),
+            ("**/x/**", "x/y.ts", True),
+            ("src/*", "src/*", True),
         ],
     )
     def test_glob_semantics(self, pattern, path, expected):
-        globs, warnings = pr_gate.project_globs({"test_paths": [pattern]}, "test_paths")
+        globs, warnings = path_globs.project_globs({"test_paths": [pattern]}, "test_paths")
         assert warnings == []
-        assert bool(globs[0][1].fullmatch(path)) is expected
+        assert globs[0].matches(path) is expected
+
+    @pytest.mark.parametrize(
+        "pattern, path",
+        [
+            ("******x", "a" * 200),
+            ("**/" * 8 + "x.ts", "/".join(["a"] * 40) + "/y.ts"),
+            ("*a" * 30 + "b", "a" * 170),
+            ("a/" + "?*" * 40 + "x", "a/" + "a" * 150),
+        ],
+    )
+    def test_no_catastrophic_backtracking(self, pattern, path):
+        globs, _ = path_globs.project_globs({"k": [pattern]}, "k")
+        start = time.perf_counter()
+        assert globs[0].matches(path) is False
+        assert time.perf_counter() - start < 0.1
+
+    @pytest.mark.parametrize(
+        "pattern, wide",
+        [
+            ("**/*.ts", True),
+            ("*.*", True),
+            ("**/auth.ts", True),
+            ("src/**", True),
+            ("src/**/*.ts", True),
+            ("iac/", True),
+            ("iac/src/lib/permissions-policy.ts", False),
+            ("iac/**/permissions-policy.ts", False),
+            ("saas/app/playwright/**", False),
+            ("**/__e2e__/**", False),
+            ("auth.ts", False),
+        ],
+    )
+    def test_wide_classification(self, pattern, wide):
+        globs, warnings = path_globs.project_globs({"k": [pattern]}, "k")
+        assert warnings == []
+        assert globs[0].wide is wide
+
+    def test_wide_glob_warned_with_count_on_every_scan(self):
+        guards = {"auth_paths_exclude_paths": ["**/*-policy.ts", "iac/**/permissions.ts"]}
+        paths = ["iac/permissions-policy.ts", "web/session-policy.ts", "src/auth.ts"]
+        for _ in range(2):
+            result = pr_gate.scan(paths, guards=guards)
+            assert result.auth_hits == ["src/auth.ts"]
+            assert result.warnings == [
+                "wide glob scope_guards.auth_paths_exclude_paths: **/*-policy.ts "
+                "(excluded 2 file(s) in this PR)"
+            ]
 
     @pytest.mark.parametrize(
         "pattern, reason",
@@ -362,6 +440,11 @@ class TestProjectGlobs:
             ("**", "matches every file"),
             ("**/*", "matches every file"),
             ("*/**", "matches every file"),
+            ("**/?*", "matches every file"),
+            ("**/?", "matches every file"),
+            ("?*/**", "matches every file"),
+            ("*/?*", "matches every file"),
+            ("***/****", "matches every file"),
             ("./", "matches every file"),
             ("/etc/auth/**", "absolute path"),
             ("~/auth.ts", "absolute path"),
@@ -375,7 +458,7 @@ class TestProjectGlobs:
     )
     @pytest.mark.parametrize("key", ["test_paths", "auth_paths_exclude_paths"])
     def test_rejected_patterns_warn_and_keep_scanning(self, key, pattern, reason):
-        result = pr_gate.scan(["src/auth.ts"], guards={key: [pattern, "docs/**"]})
+        result = pr_gate.scan(["src/auth.ts"], guards={key: [pattern, "docs/auth/**"]})
         assert result.auth_hits == ["src/auth.ts"]
         assert len(result.warnings) == 1
         assert key in result.warnings[0] and reason in result.warnings[0]
@@ -391,7 +474,7 @@ class TestProjectGlobs:
         ]
 
     def test_entry_count_capped(self):
-        values = [f"x{i}/**" for i in range(pr_gate.MAX_GLOBS)] + ["src/**"]
+        values = [f"x{i}/**" for i in range(path_globs.MAX_GLOBS)] + ["src/**"]
         result = pr_gate.scan(["src/auth.ts"], guards={"test_paths": values})
         assert result.auth_hits == ["src/auth.ts"]
         assert "only the first" in result.warnings[0]
@@ -429,6 +512,16 @@ class TestAuthScanCliProjectGlobs:
             "iac/src/lib/permissions-policy.ts): iac/src/lib/permissions-policy.ts"
         ) in out
         assert "cleared (test file): saas/app/__e2e__/auth.setup.ts" in out
+
+    def test_wide_glob_warned_in_output(self, monkeypatch, tmp_path, capsys):
+        base = {"test_paths": ["**/*.ts"]}
+        assert self._run(monkeypatch, tmp_path, ["src/auth.ts", "README.md"], base) == 0
+        out = capsys.readouterr().out
+        assert (
+            "config warning (base branch): wide glob scope_guards.test_paths: **/*.ts "
+            "(excluded 1 file(s) in this PR)"
+        ) in out
+        assert "excluded by project config (scope_guards.test_paths: **/*.ts): src/auth.ts" in out
 
     def test_rejected_glob_warned_and_still_gates(self, monkeypatch, tmp_path, capsys):
         base = {"test_paths": ["**"]}

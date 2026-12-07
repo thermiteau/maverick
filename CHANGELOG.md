@@ -10,15 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`maverick pr auth-scan` recognises e2e test code and takes path
-  globs** (#176). Code files under `e2e/` and `__e2e__/` are test code,
-  which covers Playwright setup projects such as `__e2e__/auth.setup.ts`;
-  a `*.setup.ts` outside a test directory is still scanned. Two new
-  `scope_guards` keys, read like `auth_paths_exclude` from the PR's base
-  branch: `test_paths` (extra test globs) and `auth_paths_exclude_paths`
-  (globs excluded from the auth-path match, for files such as an HTTP
-  `Permissions-Policy` module). `**` spans directories, `*` stays within
-  one; entries that are absolute, contain `..` or would match every file
-  are ignored with a warning. Every file a glob excludes is listed as
+  globs** (#176). Code files under `__e2e__/` are test code, and so are
+  those under `e2e/` when no directory above it is named `src`, `lib`,
+  `app`, `pkg`, `internal` or `source` (so `src/crypto/e2e/session.ts`
+  is still scanned). This covers Playwright setup projects such as
+  `__e2e__/auth.setup.ts`; a `*.setup.ts` outside a test directory is still
+  scanned. Two new `scope_guards` keys, read like `auth_paths_exclude` from
+  the PR's base branch: `test_paths` (extra test globs) and
+  `auth_paths_exclude_paths` (globs excluded from the auth-path match, for
+  files such as an HTTP `Permissions-Policy` module). `**` spans
+  directories, `*` stays within one; matching is segment-wise, without
+  regular expressions. Refused with a warning: non-strings, empty entries,
+  entries over 200 characters, absolute paths, backslashes, `..` segments,
+  and globs whose every segment is `**` or only `*`/`?` (`**/*`, `**/?*`).
+  Accepted but warned on every scan, with the number of files excluded:
+  globs with no literal directory (`**/*.ts`, `*.*`) or anchored only on one
+  top-level directory (`src/**`). Every file a glob excludes is listed as
   `excluded by project config` with its glob, and a PR that changes the
   config still holds for a human.
 
