@@ -12,7 +12,7 @@ parsed YAML, differs only in:
 
 - ``workflow-steps``: ``run:`` steps (added, removed, reordered, edited)
   and ``timeout-minutes``/``continue-on-error``/``name`` of an existing,
-  *unprivileged* job, plus the workflow's ``name``/``run-name``. A job is
+  *unprivileged* job, plus the workflow's ``name``. A job is
   privileged when it has an ``environment``, is a reusable-workflow call,
   has (or inherits from the top level) ``write`` or ``write-all``
   permissions, has ``id-token`` at either level other than ``none``, or
@@ -24,8 +24,11 @@ Everything else asks: the triggers and every other top-level key; a job's
 other keys (``needs``, ``if``, ``runs-on``, ``permissions``, ...); any
 ``uses:`` step, which must stay unchanged and in order, with none added;
 jobs added or removed; a change to which run steps reference which
-credentials; and a new ``${{ }}`` expression anywhere in a job unless it
-reads only harmless contexts (:mod:`.workflow_expressions`).
+credentials; a new expression that is not harmless
+(:mod:`.workflow_expressions`), counted per job and per field kind (``run:``
+scripts, step ``env``, step ``if``, names and the rest) so one cannot move
+into a script from an ``env`` or ``if``; and a new raw mention of
+``github.event``/``github.head_ref`` in a script.
 
 What it still allows is real: a new or rewritten ``run:`` step executes
 arbitrary code with whatever the unprivileged job already has, including a
@@ -38,9 +41,12 @@ human merge; that is the real control.
 The check fails closed with a reason the guard quotes: a new file, a file
 outside the session repository's own ``.github/workflows/``, a call without
 its content (``NotebookEdit``, Kiro), an ``old_string`` the tool would not
-apply, YAML :mod:`.workflow_yaml` refuses, a file over :data:`MAX_BYTES`,
-an analysis over :data:`ANALYSIS_SECONDS`, and any internal error. Shell
-writes and deletes never reach this module.
+apply, YAML :mod:`.workflow_yaml` refuses, a file over :data:`MAX_BYTES`
+or with more than :data:`MAX_EXPRESSIONS` ``${{``, an analysis over
+:data:`ANALYSIS_SECONDS` (a real timer where the platform has one, plus
+deadline checks), and any internal error. Shell writes and deletes never
+reach this module. A workflow in a linked worktree of the session's
+repository counts as the session's own.
 
 Like the rest of the guard this protects against accidents, not a
 deliberate bypass. The setting is read from the working tree's config like
@@ -51,10 +57,13 @@ file, and the PR auth-scan gates any PR that changes it.
 from __future__ import annotations
 
 import os
+import signal
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -68,11 +77,13 @@ WORKFLOW_PATH_FILTERS = "workflow-path-filters"
 KNOWN_VALUES = (WORKFLOW_STEPS, WORKFLOW_PATH_FILTERS)
 
 #: Files above this size (before or after the edit) are not analysed.
-MAX_BYTES = 256 * 1024
+MAX_BYTES = 64 * 1024
+#: Files with more ``${{`` than this (before or after the edit) are not analysed.
+MAX_EXPRESSIONS = 500
 #: Wall-clock budget for one analysis; the hook wrapper's own timeout is 90 s.
 ANALYSIS_SECONDS = 3.0
 
-_FREE_TOP_LEVEL = frozenset({"name", "run-name", "jobs"})
+_FREE_TOP_LEVEL = frozenset({"name", "jobs"})
 _FREE_JOB_KEYS = frozenset({"name", "timeout-minutes", "continue-on-error", "steps"})
 _RUN_STEP_KEYS = frozenset(
     {"name", "id", "if", "run", "shell", "working-directory", "env",
@@ -118,11 +129,14 @@ def judge(call: ToolCall, guards: dict) -> tuple[bool, str]:
         return False, note.strip()
     deadline = time.monotonic() + ANALYSIS_SECONDS
     try:
-        before, after = _versions(call)
-        old = parse(before, "current", deadline)
-        new = parse(after, "edited", deadline)
-        _compare(old, new, values, deadline)
-        check_deadline(deadline)
+        # The timer's exception can surface anywhere in the block, its own
+        # clean-up included; every path lands in the excepts below (ask).
+        with _alarm(ANALYSIS_SECONDS):
+            before, after = _versions(call)
+            old = parse(before, "current", deadline)
+            new = parse(after, "edited", deadline)
+            _compare(old, new, values, deadline)
+            check_deadline(deadline)
     except Refused as refused:
         why = str(refused)
     except Exception as exc:  # noqa: BLE001 — never let an analysis bug allow an edit
@@ -130,9 +144,10 @@ def judge(call: ToolCall, guards: dict) -> tuple[bool, str]:
     else:
         return True, (
             f"scope_guards.{SETTING} ({', '.join(sorted(values))}): the edit to "
-            f"{call.path} changes only run steps of unprivileged jobs or path "
-            "filters. Those steps run arbitrary code with what their job already "
-            "has; the PR still needs a human merge."
+            f"{call.path} changes only what the setting leaves free: run steps, "
+            "names, timeouts and continue-on-error of unprivileged jobs, the "
+            "workflow name, or path filters. Run steps execute arbitrary code "
+            "with what their job has; the PR still needs a human merge."
         )
     return False, (
         f"Not covered by scope_guards.{SETTING}: {why}; it needs the issue's infra "
@@ -140,9 +155,66 @@ def judge(call: ToolCall, guards: dict) -> tuple[bool, str]:
     )
 
 
+@contextmanager
+def _alarm(seconds: float) -> Iterator[None]:
+    """Raise :class:`Refused` after *seconds* of wall-clock time, where possible.
+
+    Uses ``SIGALRM`` on the main thread of a platform with ``setitimer``;
+    elsewhere the deadline checks in the analysis are the only bound.
+    """
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def on_alarm(_signum: int, _frame: Any) -> None:
+        raise Refused("the analysis took too long")
+
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    pending = signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if pending[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, *pending)
+
+
 # ---------------------------------------------------------------------------
 # Before and after text
 # ---------------------------------------------------------------------------
+
+
+def _common_dir(root: Path) -> Path | None:
+    """The git common directory of the checkout at *root*, read from disk."""
+    marker = root / ".git"
+    try:
+        if marker.is_dir():
+            return Path(os.path.realpath(marker))
+        text = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    gitdir = Path(text[len("gitdir:"):].strip())
+    gitdir = gitdir if gitdir.is_absolute() else root / gitdir
+    try:
+        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return Path(os.path.realpath(gitdir))
+    common_path = Path(common)
+    return Path(os.path.realpath(common_path if common_path.is_absolute() else gitdir / common_path))
+
+
+def _same_repository(checkout: Path, cwd: Path) -> bool:
+    """*checkout* is the cwd's repository, or a linked worktree of it."""
+    session = _repository_root(cwd)
+    if session is None or not (checkout / ".git").exists():
+        return False
+    if checkout == session:
+        return True
+    common = _common_dir(checkout)
+    return common is not None and common == _common_dir(session)
 
 
 def _repository_root(cwd: Path) -> Path | None:
@@ -165,7 +237,7 @@ def _workflow_file(call: ToolCall) -> Path:
     workflows = resolved.parent
     if not (workflows.name == "workflows" and workflows.parent.name == ".github"):
         raise Refused(f"{call.path} is not directly in a .github/workflows/ directory")
-    if workflows.parent.parent != _repository_root(call.cwd):
+    if not _same_repository(workflows.parent.parent, call.cwd):
         raise Refused(
             f"{call.path} is not in the .github/workflows/ of the repository this "
             "session's config was read from"
@@ -197,6 +269,9 @@ def _versions(call: ToolCall) -> tuple[str, str]:
         raise Refused("the tool call does not carry the edit's content")
     if len(after.encode("utf-8")) > MAX_BYTES:
         raise Refused(f"the edited file is over {MAX_BYTES // 1024} KiB")
+    for which, text in (("current", before), ("edited", after)):
+        if text.count("${{") > MAX_EXPRESSIONS:
+            raise Refused(f"the {which} file has more than {MAX_EXPRESSIONS} expressions")
     return before, after
 
 
@@ -295,13 +370,15 @@ def _compare_job(name: str, before: tuple[Any, dict], after: tuple[Any, dict]) -
     _compare_steps(name, old.get("steps", _MISSING), new.get("steps", _MISSING))
     if _step_credentials(old) != _step_credentials(new):
         raise Refused(f"the edit changes which run steps reference credentials in job `{name}`")
-    known = set(_job_expressions(old))
-    for expression in _job_expressions(new):
-        if expression in known or expr.is_harmless(expression):
-            continue
-        if expr.UNTRUSTED_RE.search(expression):
-            raise Refused(f"the edit adds untrusted input `${{{{ {expression} }}}}` in job `{name}`")
-        raise Refused(f"the edit adds expression `${{{{ {expression} }}}}` in job `{name}`")
+    added = _risky_expressions(new) - _risky_expressions(old)
+    if added:
+        kind, expression = sorted(added)[0]
+        label = "untrusted input" if expr.UNTRUSTED_RE.search(expression) else "expression"
+        raise Refused(
+            f"the edit adds {label} `${{{{ {expression} }}}}` in a `{kind}` field of job `{name}`"
+        )
+    if _script_mentions(new) > _script_mentions(old):
+        raise Refused(f"the edit adds a mention of github.event or github.head_ref to a run script in job `{name}`")
 
 
 def _privilege(job: dict, top: dict) -> str:
@@ -376,11 +453,37 @@ def _step_credentials(job: dict) -> Counter:
     return found
 
 
-def _job_expressions(job: dict) -> list[str]:
-    found: list[str] = []
-    for text, bare in _strings(job):
-        found.extend([" ".join(text.split())] if bare else expr.expressions(text))
+def _risky_expressions(job: dict) -> Counter:
+    """Multiset of ``(field kind, expression)`` that is not harmless in that kind."""
+    found: Counter = Counter()
+    for kind, text, bare in _fields(job):
+        for expression in (" ".join(text.split()),) if bare else expr.expressions(text):
+            if not expr.is_harmless(expression, kind == "run"):
+                found[(kind, expression)] += 1
     return found
+
+
+def _script_mentions(job: dict) -> int:
+    return sum(expr.untrusted_mentions(text) for kind, text, _ in _fields(job) if kind == "run")
+
+
+def _fields(job: dict) -> Iterator[tuple[str, str, bool]]:
+    """The free strings of *job*, by kind: ``run``, ``env``, ``if`` or ``other``.
+
+    Everything else in a job is compared for equality, so only these can
+    carry a new expression.
+    """
+    for key in ("name", "timeout-minutes", "continue-on-error"):
+        for text, _ in _strings(job.get(key)):
+            yield "other", text, False
+    steps = job.get("steps")
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict) or "uses" in step:
+            continue
+        for key, value in step.items():
+            kind = key if key in ("run", "env", "if") else "other"
+            for text, bare in _strings(value, key):
+                yield kind, text, bare
 
 
 def _strings(node: Any, key: str = "") -> Iterator[tuple[str, bool]]:

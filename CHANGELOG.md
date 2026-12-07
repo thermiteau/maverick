@@ -20,12 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference); with `"workflow-path-filters"`, changes confined to
   `on.<event>.paths` and `paths-ignore` are allowed. Triggers, every other
   top-level or job key (`needs` included), any `uses:` step, jobs added or
-  removed, a change to which steps reference which credentials, and any new
-  `${{ }}` expression outside a short list of harmless contexts still ask,
+  removed, a change to which steps reference which credentials, `run-name`,
+  and any new `${{ }}` expression outside a short list of harmless contexts
+  (counted per field kind, so an expression cannot move from a step's `env`
+  or `if` into a script; `env`, step and job outputs and `github.ref_name`
+  are not harmless inside a script) still ask,
   and the refusal names the part that changed. Fails closed on new files,
   unparseable YAML, anchors, tags, duplicate keys, nesting over 64, files
-  over 256 KiB, analyses over three seconds and edits the tool would not
-  apply. A new run step still runs arbitrary code with what its job has;
+  over 64 KiB or with more than 500 `${{`, unterminated expressions, analyses
+  over three seconds (a real timer) and edits the tool would not apply. A
+  workflow in a linked worktree of the session's repository counts as its
+  own. A new run step still runs arbitrary code with what its job has;
   the PR auth-scan's gate on `.github/workflows/` is unchanged and remains
   the real control, and shell writes, deletes and other infrastructure paths
   still ask. `maverick init` stops adding its `Edit`/`Write(.github/workflows/**)`

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from maverick.runtime_hooks import scope_guard, workflow_edit
+from maverick.runtime_hooks import scope_guard, workflow_edit, workflow_yaml
 from maverick.runtime_hooks import workflow_expressions as expr_mod
 
 from .hook_calls import claude_call
@@ -640,9 +640,10 @@ class TestCredentials:
         "old,new,allowed",
         [
             ("make build", "make build OS=${{ matrix.os }}", True),
-            ("make build", "make build SHA=${{ github.sha }} REF=${{ github.ref_name }}", True),
+            ("make build", "make build SHA=${{ github.sha }} RUN=${{ github.run_id }}", True),
+            ("make build", "make build REF=${{ github.ref_name }}", False),
             ("make build", "make build ${{ hashFiles('**/x') }}", True),
-            ("make build", "make build ${{ steps.prep.outputs.dir }}", True),
+            ("make build", "make build ${{ steps.prep.outputs.dir }}", False),
             ("make build", "make build ${{ inputs.target }}", False),
             ("make build", "make build ${{ github.event.inputs.target }}", False),
             ("make build", "make build ${{ github['event']['ref'] }}", False),
@@ -812,11 +813,11 @@ class TestBounds:
             call = _write(repo, CI + nested)
         started = time.monotonic()
         allowed, reason = _judge(call, BOTH)
-        assert not allowed and "deep" in reason
+        assert not allowed and ("deep" in reason or "KiB" in reason), reason
         assert time.monotonic() - started < 1
 
     def test_deep_block_nesting_asks_fast(self, repo):
-        nested = "x:\n" + "".join(" " * (i + 1) + f"k{i}:\n" for i in range(600))
+        nested = "x:\n" + "".join(" " * (i + 1) + f"k{i}:\n" for i in range(150))
         started = time.monotonic()
         allowed, reason = _judge(_write(repo, CI + nested), BOTH)
         assert not allowed and "deep" in reason
@@ -867,3 +868,218 @@ class TestRepositoryScope:
         }
         call = claude_call({"tool_name": "Edit", "tool_input": tool_input, "cwd": str(nested)})
         assert _judge(call)[0]
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: bounded scanning, expressions by field, run-name, scripts
+# ---------------------------------------------------------------------------
+
+
+def _scripted(body: str) -> str:
+    return (
+        "name: ci\non: push\npermissions:\n  contents: read\njobs:\n  build:\n"
+        "    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo "
+        + body
+        + "\n"
+    )
+
+
+class TestBoundedScanning:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "${{ ]] " * 35_714,  # the reviewer's c9 shape: 250 KB, never closed
+            "${{ ]] " * 9_000,  # the same shape under the size cap
+            "${{ ]] " * 400,  # under the expression cap: the scanner refuses
+            "${{ ' " * 400,  # an unbalanced quote
+            "${{ 'a' }} " * 600,  # over the expression cap
+            "x" * 70_000,  # over the size cap
+        ],
+    )
+    @pytest.mark.parametrize("side", ["before", "after"])
+    def test_hostile_shapes_ask_fast(self, repo, body, side):
+        if side == "before":
+            _workflow(repo, _scripted(body))
+            call = _write(repo, _scripted("ok"))
+        else:
+            _workflow(repo, _scripted("ok"))
+            call = _write(repo, _scripted(body))
+        started = time.monotonic()
+        allowed, reason = _judge(call, BOTH)
+        elapsed = time.monotonic() - started
+        assert not allowed, reason
+        assert elapsed < 0.5, elapsed
+
+    def test_quoted_close_does_not_end_an_expression(self):
+        assert expr_mod.expressions("a ${{ format('}}', github.event.x) }} b") == (
+            "format('}}', github.event.x)",
+        )
+        assert expr_mod.expressions("${{ 'it''s' }}") == ("'it''s'",)
+
+    def test_quoted_close_hiding_untrusted_input_asks(self, repo):
+        _workflow(repo, BUILD)
+        new = _build("make build", "make build ${{ format('}}', github.event.issue.title) }}")
+        assert not _judge(_write(repo, new))[0]
+
+    @pytest.mark.parametrize("text", ["${{ x", "${{ 'x }}", "${{ 'a'' }}"])
+    def test_unterminated_or_unbalanced_refuses(self, text):
+        with pytest.raises(workflow_yaml.Refused):
+            expr_mod.expressions(text)
+
+    def test_scanner_is_linear(self):
+        started = time.monotonic()
+        expr_mod.expressions.__wrapped__("${{ '' }} " * 200_000)
+        assert time.monotonic() - started < 1
+
+    def test_hard_timer_ends_a_stuck_analysis(self, repo, monkeypatch):
+        monkeypatch.setattr(workflow_edit, "ANALYSIS_SECONDS", 0.2)
+        monkeypatch.setattr(workflow_edit, "_compare", lambda *_a: time.sleep(5))
+        started = time.monotonic()
+        allowed, reason = _judge(_edit(repo, "make lint", "make lint2"))
+        assert not allowed and "too long" in reason
+        assert time.monotonic() - started < 1
+
+    def test_timer_restores_the_previous_handler(self, repo):
+        import signal
+
+        before = signal.getsignal(signal.SIGALRM)
+        _judge(_edit(repo, "make lint", "make lint2"))
+        assert signal.getsignal(signal.SIGALRM) is before
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+class TestExpressionsByField:
+    @pytest.mark.parametrize(
+        "before_step,after_step",
+        [
+            (  # inline an env value into the script
+                "      - run: echo \"$T\"\n        env:\n          T: ${{ github.event.pull_request.title }}\n",
+                "      - run: echo \"${{ github.event.pull_request.title }}\"\n        env:\n          T: ${{ github.event.pull_request.title }}\n",
+            ),
+            (  # copy an if expression into the script
+                "      - run: echo hi\n        if: contains(github.event.head_commit.message, 'x')\n",
+                "      - run: echo ${{ github.event.head_commit.message }}\n        if: contains(github.event.head_commit.message, 'x')\n",
+            ),
+            (  # move from one step's env into another step's script
+                "      - run: echo a\n        env:\n          T: ${{ inputs.target }}\n      - run: echo b\n",
+                "      - run: echo a\n        env:\n          T: ${{ inputs.target }}\n      - run: echo ${{ inputs.target }}\n",
+            ),
+            (  # a second copy of a script expression
+                "      - run: echo ${{ inputs.target }}\n",
+                "      - run: echo ${{ inputs.target }} ${{ inputs.target }}\n",
+            ),
+        ],
+    )
+    def test_moving_an_expression_into_a_script_asks(self, repo, before_step, after_step):
+        _workflow(repo, _build("      - run: make build\n", before_step))
+        assert not _judge(_write(repo, _build("      - run: make build\n", after_step)))[0]
+
+    def test_existing_script_expression_kept_is_allowed(self, repo):
+        step = "      - run: echo ${{ inputs.target }}\n"
+        _workflow(repo, _build("      - run: make build\n", step))
+        new = _build("      - run: make build\n", step).replace("make check", "make check2")
+        assert _judge(_write(repo, new))[0]
+
+    def test_script_expression_moved_between_steps_is_allowed(self, repo):
+        _workflow(repo, _build("      - run: make build\n", "      - run: echo ${{ inputs.t }}\n"))
+        new = _build(
+            "      - name: check no secrets leak\n        run: make check\n      - run: make build\n",
+            "      - name: check no secrets leak\n        run: make check ${{ inputs.t }}\n      - run: make build\n",
+        )
+        assert _judge(_write(repo, new))[0]
+
+    @pytest.mark.parametrize(
+        "kind,text,allowed",
+        [
+            ("env", "${{ env.X }}", True),
+            ("env", "${{ steps.a.outputs.b }}", True),
+            ("env", "${{ needs.a.outputs.b }}", True),
+            ("env", "${{ github.ref_name }}", True),
+            ("if", "steps.a.outputs.b == 'x'", True),
+            ("run", "${{ env.X }}", False),
+            ("run", "${{ steps.a.outputs.b }}", False),
+            ("run", "${{ needs.a.outputs.b }}", False),
+            ("run", "${{ github.ref_name }}", False),
+            ("run", "${{ github.base_ref }}", False),
+            ("run", "${{ matrix.os }} ${{ runner.os }} ${{ github.sha }}", True),
+            ("run", "${{ github.repository }} ${{ github.event_name }}", True),
+        ],
+    )
+    def test_indirect_input_in_scripts(self, repo, kind, text, allowed):
+        _workflow(repo, BUILD)
+        if kind == "run":
+            new = _build("run: make build", f"run: make build {text}")
+        elif kind == "env":
+            new = _build("      - run: make build\n", f"      - run: make build\n        env:\n          X: {text}\n")
+        else:
+            new = _build("      - run: make build\n", f"      - run: make build\n        if: {text}\n")
+        got, reason = _judge(_write(repo, new))
+        assert got is allowed, reason
+
+    def test_raw_untrusted_mention_in_a_script_asks(self, repo):
+        _workflow(repo, BUILD)
+        new = _build("run: make build", "run: jq .github.event.issue.title \"$GITHUB_EVENT_PATH\"; echo github.event")
+        assert not _judge(_write(repo, new))[0]
+
+
+class TestNames:
+    @pytest.mark.parametrize(
+        "old,new,allowed",
+        [
+            ("name: Build\n", "name: Build and test\n", True),
+            ("name: Build\n", "name: Build\nrun-name: Build ${{ github.sha }}\n", False),
+            ("name: Build\n", "name: Build\nrun-name: ${{ secrets.X }}\n", False),
+            ("      - name: check no secrets leak\n", "      - name: check ${{ secrets.X }}\n", False),
+            ("      - name: check no secrets leak\n", "      - name: check ${{ inputs.x }}\n", False),
+            ("      - name: check no secrets leak\n", "      - name: check ${{ matrix.os }}\n", True),
+            ("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    name: ${{ github.event.x }}\n", False),
+        ],
+    )
+    def test_names(self, repo, old, new, allowed):
+        _workflow(repo, BUILD)
+        assert _judge(_write(repo, _build(old, new)))[0] is allowed
+
+
+class TestLinkedWorktree:
+    @pytest.fixture
+    def main_and_worktree(self, tmp_path):
+        main = tmp_path / "main"
+        main.mkdir()
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run([*git, "init", "-q", str(main)], check=True)
+        (main / ".github" / "workflows").mkdir(parents=True)
+        (main / ".github" / "workflows" / "x.yml").write_text(CI)
+        subprocess.run([*git, "-C", str(main), "add", "-A"], check=True)
+        subprocess.run([*git, "-C", str(main), "commit", "-qm", "init"], check=True)
+        tree = main / ".maverick" / "worktrees" / "7"
+        subprocess.run(
+            [*git, "-C", str(main), "worktree", "add", "-q", "-b", "feat/7", str(tree)], check=True
+        )
+        return main, tree
+
+    def _call(self, cwd: Path, file: Path):
+        tool_input = {"file_path": str(file), "old_string": "make lint", "new_string": "make lint2"}
+        return claude_call({"tool_name": "Edit", "tool_input": tool_input, "cwd": str(cwd)})
+
+    def test_cwd_in_main_checkout_file_in_worktree(self, main_and_worktree):
+        main, tree = main_and_worktree
+        allowed, reason = _judge(self._call(main, tree / ".github/workflows/x.yml"))
+        assert allowed, reason
+
+    def test_cwd_in_worktree_file_in_main(self, main_and_worktree):
+        main, tree = main_and_worktree
+        assert _judge(self._call(tree, main / ".github/workflows/x.yml"))[0]
+
+    def test_other_repository_still_asks(self, main_and_worktree, tmp_path):
+        main, _ = main_and_worktree
+        other = tmp_path / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        (other / ".github" / "workflows").mkdir(parents=True)
+        (other / ".github" / "workflows" / "x.yml").write_text(CI)
+        assert not _judge(self._call(main, other / ".github/workflows/x.yml"))[0]
+
+    def test_through_the_scope_guard(self, main_and_worktree):
+        main, tree = main_and_worktree
+        _configure(main, STEPS)
+        call = self._call(main, tree / ".github/workflows/x.yml")
+        assert scope_guard.decide(call).decision == scope_guard.ALLOW

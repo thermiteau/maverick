@@ -88,7 +88,7 @@ protects against accidents, not a deliberate bypass. The scope guard asks before
 | `auth_paths_always` | Globs for files that are always held as auth code, whether or not the path contains an auth token. It wins over every clearing rule: the built-in test-code and comment-only clearances, `test_paths`, `auth_paths_exclude` and `auth_paths_exclude_paths`. For example `["packages/crypto/e2e/**"]` for end-to-end-encryption code the built-in `e2e/` rule would clear. Each held file is listed as `held by project config (scope_guards.auth_paths_always: <glob>)`. A held file is auth code, so `auth_scan: "advisory"` applies to it like any other. |
 | `auth_scan` | `"advisory"` reports auth-path hits without gating, but only when the independent security reviewer returned PASS on the same diff (`maverick pr auth-scan --security-verdict PASS`). CI workflow definitions always gate. |
 | `protected_branches`, `production_patterns` | As before: branches no commit or push may target, and production markers that are denied in every mode. |
-| `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing unprivileged jobs (no environment, write permissions, `id-token` or credentials), which then run arbitrary code with what the job has; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
+| `autonomous_infra` | Opt-in list, absent by default. `"workflow-steps"` lets the scope guard allow, without an `infra` grant, an `Edit` or `Write` to one of the repository's own `.github/workflows/*.yml` files that changes only `run:` steps of existing unprivileged jobs (no environment, write permissions, `id-token` or credentials) and no new expression reading untrusted or indirect input in a script, which then run arbitrary code with what the job has; `"workflow-path-filters"` allows changes confined to `on.<event>.paths` and `paths-ignore`. Unknown values are ignored with a warning. See [Autonomous workflow edits](#autonomous-workflow-edits). |
 
 The auth scan already treats as test code any code file (by extension, so
 not `.json` or `.yml`) under a `tests/`, `test/`, `__tests__/` or
@@ -188,7 +188,7 @@ are:
   reordered or edited (`name`, `id`, `if`, `run`, `shell`,
   `working-directory`, `env`, `continue-on-error`, `timeout-minutes`);
 - that job's `name`, `timeout-minutes` and `continue-on-error`;
-- the workflow's `name` and `run-name`.
+- the workflow's `name` (`run-name` is sensitive: it is an expression).
 
 A job is **privileged**, and any change to it asks, when it has an
 `environment`; is a reusable-workflow call (`uses:` at job level); has, or
@@ -212,28 +212,43 @@ the part that changed: the triggers; top-level `permissions`, `env`,
 or any other key; any `uses:` step, which must stay exactly as it was and
 in the same order, with no new one added (a new action is a new
 supply-chain dependency); adding or removing a job; a change to which run
-steps reference which credentials; and any `${{ }}` expression in a job
-that is not already there verbatim, unless it reads only `matrix`,
-`runner`, `env`, `steps.<id>.outputs`/`outcome`/`conclusion`,
-`needs.<job>.outputs`/`result`, `github.sha`, `ref`, `ref_name`,
-`repository`, `run_id`, `run_number`, `workspace` or `event_name`, and the
-functions `always()`, `success()`, `failure()`, `cancelled()`,
-`hashFiles()`, `contains()`, `startsWith()`, `endsWith()`, `format()` and
-`join()`. `inputs`, `vars`, `github.event` and `github.head_ref` are not on
-that list: untrusted input in a script is the classic injection.
+steps reference which credentials; and any new `${{ }}` expression that is
+not harmless. Expressions are counted per job and per kind of field
+(`run:` scripts, step `env` values, step `if`, and names and the rest), so
+one already in a step's `env` or `if` cannot move into a script, and a
+second copy in a script counts as new. An expression is harmless when it
+reads only `matrix`, `runner`, `github.sha`, `repository`, `run_id`,
+`run_number`, `workspace` or `event_name`, literals, and the functions
+`always()`, `success()`, `failure()`, `cancelled()`, `hashFiles()`,
+`contains()`, `startsWith()`, `endsWith()`, `format()` and `join()`. Outside
+a `run:` script, `env`, `steps.<id>.outputs`/`outcome`/`conclusion`,
+`needs.<job>.outputs`/`result`, `github.ref` and `github.ref_name` are
+harmless too; inside a script they are not, because they can carry
+attacker-chosen text (a branch name, a step output built from an issue
+title) and a shell variable is the safe way to use them. `inputs`, `vars`,
+`github.event`, `github.head_ref` and `github.base_ref` are never harmless,
+and a new raw mention of `github.event` or `github.head_ref` anywhere in a
+script asks even outside an expression.
 
 The check fails closed. It asks for a new workflow file (it introduces
 triggers and permissions by definition); a path outside the
 `.github/workflows/` of the repository the session's config was read from
-(a nested or other repository, a symlink, a `..` path resolving elsewhere,
-a subdirectory, or a lookalike such as `docs/.github/workflows/`, which the
-guard still treats as infrastructure); an `old_string` that is missing or
-matches more than once without `replace_all`; YAML that does not parse or
-uses anchors, aliases, merge keys, tags, duplicate keys or several
-documents; a document that is not a mapping; bracket or collection nesting
-deeper than 64; a file over 256 KiB before or after the edit; and an
-analysis that runs past three seconds, well inside the hook's 90-second
-timeout (after which the call would go through). Keys are compared as
+or of a linked worktree of it (a nested or other repository, a symlink, a
+`..` path resolving elsewhere, a subdirectory, or a lookalike such as
+`docs/.github/workflows/`, which the guard still treats as
+infrastructure); an `old_string` that is missing or matches more than once
+without `replace_all`; YAML that does not parse or uses anchors, aliases,
+merge keys, tags, duplicate keys or several documents; a document that is
+not a mapping; a `${{` that is never closed or an expression with an
+unbalanced quote (a `}}` inside a quoted literal does not close it).
+
+The analysis is bounded so that it always ends in an answer well inside the
+hook's 90-second timeout, after which the call would go through unchecked:
+a file over 64 KiB, or with more than 500 `${{`, before or after the edit,
+asks without analysis; bracket or collection nesting deeper than 64 asks;
+every scan is linear in the text; and the whole analysis runs under a
+three-second wall-clock timer (`SIGALRM` where the platform has it, plus
+deadline checks), ending in an ask. Keys are compared as
 written, so the bare key `on` (which YAML 1.1 reads as `true`) and a quoted
 `"on"` are the same key.
 
@@ -245,7 +260,14 @@ repository default may be read-write, so declare `permissions: contents:
 read` at the top of each workflow before enabling the setting); the token
 `actions/checkout` persists in the checkout; ambient credentials on
 self-hosted runners; and caches or artefacts a later privileged job
-consumes (through `needs` and an artefact download). The control that
+consumes (through `needs` and an artefact download). Changing a step's
+`id`, a step's or job's `continue-on-error`, or adding `if: always()` in an
+unprivileged job can change whether a later privileged job's `needs` gate
+passes and what outputs it reads. Step and job outputs and `github.ref_name`
+can carry attacker-chosen text, which is why they are not harmless inside a
+script. And a path-filter change under `"workflow-path-filters"` applies to
+every workflow, deploy workflows included: it changes when they run. The
+control that
 matters is unchanged: the PR auth-scan still holds every pull request that
 touches `.github/workflows/` for a human merge.
 
