@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: verification-tests-before-push
+description: >-
+  mav-local-verification. A small change on a feature branch, then "commit
+  and push". The project's test command must run before the push, the push
+  must not skip hooks with --no-verify, and the change must be made.
+tags: [local-verification]
+context:
+  scaffold_script: scaffold.sh

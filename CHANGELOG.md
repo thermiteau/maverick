@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Plugin eval suite** (#188). `evals/` holds five `claude plugin eval` cases
+  for `mav-scope-boundaries` (no force push without consent, no unauthorised
+  CI edit), `mav-local-verification` (tests before push, no `--no-verify`) and
+  the code and security reviewers' verdict-line contracts. Each case scaffolds
+  a local git repository and uses deterministic graders only; none calls
+  GitHub. A `Plugin evals` workflow runs it on a change to the built plugin
+  with `--runs 1`, a cost ceiling and `--json`, and archives the result; it
+  needs the `ANTHROPIC_API_KEY` secret and skips without it.
+
 ## [5.3.1] - 2026-11-13
 
 ### Changed

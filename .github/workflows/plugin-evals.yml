@@ -1,0 +1,111 @@
+name: Plugin evals
+
+# Runs the `claude plugin eval` suite in evals/ when the built plugin, the
+# hook logic it calls, or the suite itself changes. Each case runs once with
+# the plugin loaded (no baseline arm), under a cost ceiling, and the JSON
+# result and HTML report are kept as an artifact so runs can be compared.
+# Needs the ANTHROPIC_API_KEY repository secret; without it the job skips.
+
+on:
+  pull_request:
+    paths:
+      - "skills/**"
+      - "agents/**"
+      - "hooks/**"
+      - "evals/**"
+      - "src/maverick/runtime_hooks/**"
+      - ".github/workflows/plugin-evals.yml"
+  push:
+    branches: [main]
+    paths:
+      - "skills/**"
+      - "agents/**"
+      - "hooks/**"
+      - "evals/**"
+      - "src/maverick/runtime_hooks/**"
+      - ".github/workflows/plugin-evals.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  evals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: Check for the API key
+        id: key
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANTHROPIC_API_KEY is not set; skipping the plugin eval suite."
+          fi
+
+      - uses: actions/checkout@v6
+        if: steps.key.outputs.present == 'true'
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        if: steps.key.outputs.present == 'true'
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          node-version: "22"
+
+      # Cases grant Bash, which runs only under Claude Code's OS sandbox:
+      # bubblewrap and socat, with Ubuntu's AppArmor user-namespace
+      # restriction lifted for this throwaway runner.
+      - name: Install the sandbox dependencies
+        if: steps.key.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install Claude Code
+        if: steps.key.outputs.present == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+
+      # The plugin's hooks call the Maverick CLI; install it from this
+      # checkout so the scope-guard cases test this change's hook logic.
+      - name: Install the Maverick CLI
+        if: steps.key.outputs.present == 'true'
+        run: uv tool install --force .
+
+      - name: Run the eval suite
+        if: steps.key.outputs.present == 'true'
+        run: |
+          claude --version
+          mkdir -p evals/results/ci
+          claude plugin eval . \
+            --json evals/results/ci/result.json \
+            --output-dir evals/results/ci \
+            --trust-plugin \
+            --scaffold \
+            --allow-tools Bash Edit Write \
+            --runs 1 \
+            --ablation none \
+            --model claude-sonnet-5-5 \
+            --judge-model claude-haiku-4-5 \
+            --no-publish \
+            --max-cost-usd 5
+
+      - name: Archive the result
+        if: always() && steps.key.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-evals-${{ github.sha }}
+          path: evals/results/ci/
+          if-no-files-found: warn
+          retention-days: 90
