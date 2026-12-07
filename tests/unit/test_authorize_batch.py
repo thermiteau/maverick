@@ -1,0 +1,348 @@
+"""Tests for the batch form of `maverick coord authorize` (#170)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from maverick import authorize_batch, coord_cli, coordinator, worktree
+
+AUTH_REL = Path(".maverick/session-auth.json")
+
+
+def _parse(*argv: str) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    coord_cli.build_subparsers(sub)
+    return parser.parse_args(["coord", "authorize", *argv])
+
+
+class FakeGitHub:
+    """Issue labels and bodies keyed by issue number; counts calls per issue."""
+
+    def __init__(self, issues: dict[int, dict], failing: set[int] = frozenset()):
+        self.issues = issues
+        self.failing = set(failing)
+        self.calls: dict[int, int] = {}
+        self.mirrored: list[tuple[int, list[str]]] = []
+        self.listed: list[tuple[str, ...]] = []
+        self.open_issues: list[int] = []
+
+    def _count(self, issue: int) -> None:
+        self.calls[issue] = self.calls.get(issue, 0) + 1
+        if issue in self.failing:
+            raise subprocess.CalledProcessError(
+                1, ["gh"], stderr="HTTP 502: Bad Gateway\nmore detail"
+            )
+
+    def labels(self, repo: str, issue: int) -> list[str]:
+        self._count(issue)
+        return list(self.issues.get(issue, {}).get("labels", []))
+
+    def gh(self, *args: str, env=None) -> str:
+        if args[:2] == ("issue", "list"):
+            self.listed.append(args)
+            return json.dumps([{"number": n} for n in self.open_issues])
+        assert args[:2] == ("issue", "view") and "body" in args
+        issue = int(args[2])
+        self._count(issue)
+        return json.dumps({"body": self.issues.get(issue, {}).get("body", "")})
+
+    def mirror(self, repo, issue, updates, env=None):
+        self.mirrored.append((issue, updates["authorized"]))
+        return updates
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A coordinator checkout with story worktrees for #791 and #808."""
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / ".maverick" / "worktrees"
+    trees = {
+        791: root / "fix__791-ci-path-filters",
+        808: root / "chore__808-workflow-wiring",
+        900: root / "feat__900-unrelated",
+    }
+    for path in trees.values():
+        path.mkdir(parents=True)
+    listing = [
+        worktree.Worktree(path=tmp_path, branch="main", head="a"),
+        worktree.Worktree(path=trees[791], branch="fix/791-ci-path-filters", head="b"),
+        worktree.Worktree(path=trees[808], branch="chore/808-workflow-wiring", head="c"),
+        worktree.Worktree(path=trees[900], branch="feat/900-unrelated", head="d"),
+    ]
+    monkeypatch.setattr(worktree, "list_worktrees", lambda: listing)
+    return trees
+
+
+@pytest.fixture
+def github(monkeypatch):
+    def install(issues, failing=frozenset()):
+        fake = FakeGitHub(issues, failing)
+        monkeypatch.setattr(coordinator, "_issue_labels", fake.labels)
+        monkeypatch.setattr(coordinator, "_gh", fake.gh)
+        monkeypatch.setattr("maverick.gh_state.patch_task_progress", fake.mirror)
+        return fake
+
+    return install
+
+
+LABELLED = {"labels": ["maverick-authorize-infra"]}
+BODY_LINE = {"labels": [], "body": "Wire it up.\n\nMaverick-Authorize: infra\n"}
+UNAUTHORIZED = {"labels": ["bug"], "body": "Fix CI."}
+
+
+def _grant(path: Path) -> dict:
+    return json.loads((path / AUTH_REL).read_text())
+
+
+class TestAllGranted:
+    def test_each_grant_lands_in_its_own_worktree(self, project, github, capsys):
+        github({791: LABELLED, 808: BODY_LINE})
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791,808", "infra"))
+
+        assert rc == 0
+        assert _grant(project[791])["issue"] == 791
+        assert _grant(project[791])["scopes"] == ["infra"]
+        assert _grant(project[808])["issue"] == 808
+        # Neither the coordinator's checkout nor an unrelated worktree gains a scope.
+        assert not AUTH_REL.exists()
+        assert not (project[900] / AUTH_REL).exists()
+        out = capsys.readouterr().out
+        assert "#791" in out and "granted" in out
+        assert "2 of 2 issue(s) authorize 'infra'" in out
+
+    def test_issue_without_worktree_is_verified_not_written(self, project, github):
+        fake = github({814: LABELLED})
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "814", "infra"))
+
+        assert rc == 0
+        assert not AUTH_REL.exists()
+        assert fake.mirrored == [(814, ["infra"])]
+
+    def test_existing_scopes_for_the_same_issue_are_kept(self, project, github):
+        github({791: LABELLED})
+        (project[791] / ".maverick").mkdir()
+        (project[791] / AUTH_REL).write_text(
+            json.dumps({"repo": "o/r", "issue": 791, "scopes": ["deps"]})
+        )
+        coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
+        assert _grant(project[791])["scopes"] == ["deps", "infra"]
+
+
+class TestMixed:
+    def test_unauthorized_issues_are_reported_not_fatal(self, project, github, capsys):
+        fake = github({791: LABELLED, 808: UNAUTHORIZED})
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "791,808", "infra", "--json")
+        )
+
+        assert rc == 3
+        report = json.loads(capsys.readouterr().out)
+        assert report["outcome"] == "partial"
+        by_issue = {r["issue"]: r for r in report["results"]}
+        assert by_issue[791]["status"] == "granted"
+        assert by_issue[808]["status"] == "not_authorized"
+        assert "maverick-authorize-infra" in by_issue[808]["reason"]
+        assert not (project[808] / AUTH_REL).exists()
+        assert fake.mirrored == [(791, ["infra"])]
+
+    def test_none_authorized_exits_2(self, project, github):
+        github({791: UNAUTHORIZED, 808: UNAUTHORIZED})
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791,808", "infra"))
+        assert rc == 2
+
+
+class TestGitHubErrors:
+    def test_one_failure_does_not_stop_the_rest(self, project, github, capsys):
+        github({791: LABELLED, 808: LABELLED, 814: LABELLED}, failing={808})
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "808,791,814", "infra", "--json")
+        )
+
+        assert rc == 3
+        results = json.loads(capsys.readouterr().out)["results"]
+        assert [r["issue"] for r in results] == [808, 791, 814]
+        assert results[0]["status"] == "error"
+        assert results[0]["reason"] == "could not verify: HTTP 502: Bad Gateway"
+        assert [r["status"] for r in results[1:]] == ["granted", "verified"]
+        assert not (project[808] / AUTH_REL).exists()
+
+    def test_no_more_github_calls_per_issue_than_the_single_form(
+        self, project, github
+    ):
+        fake = github({791: LABELLED, 808: BODY_LINE, 814: UNAUTHORIZED})
+        coord_cli._coord_authorize(_parse("o/r", "--issues", "791,808,814", "infra"))
+        # Label read, plus the body only when the label is absent: as `authorize`.
+        assert fake.calls == {791: 1, 808: 2, 814: 2}
+        # One task-progress mirror per granted issue, as `authorize`.
+        assert [n for n, _ in fake.mirrored] == [791, 808]
+
+
+class TestBounds:
+    def test_duplicates_are_checked_once(self, project, github, capsys):
+        fake = github({791: LABELLED, 808: LABELLED})
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "791,808,791", "--issues", "#808", "infra", "--json")
+        )
+        assert rc == 0
+        results = json.loads(capsys.readouterr().out)["results"]
+        assert [r["issue"] for r in results] == [791, 808]
+        assert fake.calls == {791: 1, 808: 1}
+
+    def test_over_the_maximum_is_refused_before_any_call(self, project, github, capsys):
+        fake = github({})
+        too_many = ",".join(str(n) for n in range(1, authorize_batch.MAX_BATCH_ISSUES + 2))
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", too_many, "infra"))
+        assert rc == 1
+        assert "at most 50" in capsys.readouterr().err
+        assert fake.calls == {}
+
+    @pytest.mark.parametrize("bad", ["0", "-3", "abc", "1,,2", "12.5"])
+    def test_invalid_issue_numbers_are_refused(self, project, github, capsys, bad):
+        fake = github({})
+        rc = coord_cli._coord_authorize(_parse("o/r", f"--issues={bad}", "infra"))
+        assert rc == 1
+        assert "invalid issue number" in capsys.readouterr().err
+        assert fake.calls == {}
+
+    def test_issue_number_with_batch_flags_is_refused(self, project, github, capsys):
+        fake = github({})
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "42", "infra", "--issues", "791")
+        )
+        assert rc == 1
+        assert fake.calls == {}
+
+
+class TestSelfGrantRefusal:
+    """#788: a story agent cannot grant itself a scope its issue never
+    authorized. The batch form must refuse exactly where the single form does."""
+
+    def test_story_agent_in_its_worktree_is_refused_by_both_forms(
+        self, project, github, monkeypatch
+    ):
+        github({791: UNAUTHORIZED})
+        monkeypatch.chdir(project[791])
+
+        single = coord_cli._coord_authorize(_parse("o/r", "791", "infra"))
+        batch = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
+
+        assert single == 2
+        assert batch == 2
+        assert not (project[791] / AUTH_REL).exists()
+
+    def test_batch_uses_the_single_form_verification(self, project, github, monkeypatch):
+        github({791: LABELLED})
+        seen = []
+        real = coordinator.verify_authorization
+
+        def spy(repo, issue, scope, env=None):
+            seen.append((repo, issue, scope))
+            return real(repo, issue, scope, env=env)
+
+        monkeypatch.setattr(coordinator, "verify_authorization", spy)
+        coord_cli._coord_authorize(_parse("o/r", "--issues", "791", " INFRA "))
+        assert seen == [("o/r", 791, "infra")]
+
+    def test_label_for_another_scope_does_not_grant(self, project, github):
+        github({791: {"labels": ["maverick-authorize-deps"], "body": ""}})
+        rc = coord_cli._coord_authorize(_parse("o/r", "--issues", "791", "infra"))
+        assert rc == 2
+        assert not (project[791] / AUTH_REL).exists()
+
+
+class TestJsonShape:
+    def test_json_report(self, project, github, capsys):
+        github({791: LABELLED, 814: UNAUTHORIZED})
+        coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "791,814", "infra", "--json")
+        )
+        report = json.loads(capsys.readouterr().out)
+        assert set(report) == {"repo", "scope", "outcome", "results"}
+        assert report["repo"] == "o/r"
+        assert report["scope"] == "infra"
+        granted, refused = report["results"]
+        assert granted == {
+            "issue": 791,
+            "status": "granted",
+            "worktree": str(project[791]),
+        }
+        assert set(refused) == {"issue", "status", "worktree", "reason"}
+        assert refused["worktree"] is None
+
+
+class TestSelection:
+    def test_label_and_milestone_select_open_issues(self, project, github):
+        fake = github({791: LABELLED, 808: LABELLED})
+        fake.open_issues = [808, 791]
+        rc = coord_cli._coord_authorize(
+            _parse("o/r", "--label", "ci", "--milestone", "Run 3", "infra")
+        )
+        assert rc == 0
+        (listed,) = fake.listed
+        assert ("--state", "open") == listed[4:6]
+        assert listed[listed.index("--label") + 1] == "ci"
+        assert listed[listed.index("--milestone") + 1] == "Run 3"
+        assert listed[listed.index("--limit") + 1] == str(
+            authorize_batch.MAX_BATCH_ISSUES + 1
+        )
+
+    def test_selection_combines_with_issues(self, project, github, capsys):
+        fake = github({791: LABELLED, 808: LABELLED})
+        fake.open_issues = [808]
+        coord_cli._coord_authorize(
+            _parse("o/r", "--issues", "791,808", "--label", "ci", "infra", "--json")
+        )
+        results = json.loads(capsys.readouterr().out)["results"]
+        assert [r["issue"] for r in results] == [791, 808]
+
+    def test_empty_selection_is_refused(self, project, github, capsys):
+        github({}).open_issues = []
+        rc = coord_cli._coord_authorize(_parse("o/r", "--label", "ci", "infra"))
+        assert rc == 1
+        assert "no issues selected" in capsys.readouterr().err
+
+    def test_listing_failure_is_refused(self, project, monkeypatch, capsys):
+        def boom(*args, env=None):
+            raise subprocess.CalledProcessError(1, ["gh"], stderr="no such milestone")
+
+        monkeypatch.setattr(coordinator, "_gh", boom)
+        rc = coord_cli._coord_authorize(_parse("o/r", "--milestone", "X", "infra"))
+        assert rc == 1
+        assert "no such milestone" in capsys.readouterr().err
+
+
+class TestSingleFormUnchanged:
+    def test_parses_issue_and_scope(self):
+        args = _parse("o/r", "42", "infra")
+        assert args._handler is coord_cli._coord_authorize
+        assert args.targets == ["42", "infra"]
+
+    def test_grants_in_the_current_directory(self, tmp_path, github, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        github({42: LABELLED})
+        rc = coord_cli._coord_authorize(_parse("o/r", "42", "infra"))
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["scopes"] == ["infra"]
+        assert json.loads(AUTH_REL.read_text())["issue"] == 42
+
+    def test_rejection_exits_2(self, tmp_path, github, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        github({42: UNAUTHORIZED})
+        assert coord_cli._coord_authorize(_parse("o/r", "42", "infra")) == 2
+        assert "authorization rejected" in capsys.readouterr().err
+
+    def test_non_integer_issue_is_a_usage_error(self):
+        with pytest.raises(SystemExit) as exc:
+            coord_cli._coord_authorize(_parse("o/r", "abc", "infra"))
+        assert exc.value.code == 2
+
+    def test_missing_scope_is_a_usage_error(self):
+        with pytest.raises(SystemExit) as exc:
+            coord_cli._coord_authorize(_parse("o/r", "42"))
+        assert exc.value.code == 2

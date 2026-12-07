@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`maverick coord authorize` takes a list of issues** (#170).
+  `maverick coord authorize <repo> --issues 791,808,814 infra` (comma-separated
+  and/or repeated; `--label` and `--milestone` select open issues) verifies each
+  issue exactly as the single-issue form does, through the same function, and
+  writes each grant only into that issue's own story worktree, never the
+  caller's checkout. Issues that lack the authorization or fail to verify are
+  reported rather than failing the batch; one GitHub error does not stop the
+  rest. Output is a table or `--json`; exit 0 when every issue passed, 3 when
+  some did, 2 when none did, 1 for an invalid request. At most 50 distinct
+  issues per call; duplicates are checked once. The single-issue form is
+  unchanged.
+
 ## [5.4.0] - 2026-12-07
 
 ### Changed

@@ -147,6 +147,37 @@ Do **not** attempt trap-on-exit wrappers: each Bash tool call is a fresh
 shell, so a trap can never survive to session end — the pattern only
 produces false confidence.
 
+## Authorizing guarded scopes for a batch
+
+A coordinator starting a backlog run or a wave can check and grant a
+guarded scope (such as `infra`) for many issues in one call instead of
+one `coord authorize` per issue:
+
+```bash
+# After creating the story worktrees for the run:
+uv run maverick coord authorize <repo> --issues 791,808,814 infra
+# Or select open issues by label and/or milestone (combinable with --issues):
+uv run maverick coord authorize <repo> --label ci --milestone "Backlog run 3" infra --json
+```
+
+Each issue is verified exactly as the single form verifies it: the
+`maverick-authorize-<scope>` label or a `Maverick-Authorize: <scope>`
+body line, which only a human adds. The batch never grants what the
+single form would refuse, and the coordinator's own checkout gains no
+scope.
+
+| Status | Meaning |
+| --- | --- |
+| `granted` | Authorized on the issue; the grant was written into that issue's own story worktree (`.maverick/worktrees/`, branch naming the issue). |
+| `verified` | Authorized, but no single story worktree exists yet; the story agent records the grant in its worktree with the single form when it starts. |
+| `not_authorized` | The issue lacks the label and the body line. Do not hand it to a story agent as infrastructure work: ask a human to authorize it, or park it. |
+| `error` | GitHub could not be read for that issue; retry it on its own. |
+
+Exit codes: `0` every issue granted or verified, `3` some did and some
+did not, `2` none did, `1` invalid request (bad issue number, more than
+50 distinct issues, nothing selected). One issue's failure never stops
+the rest.
+
 ## Rules
 
 - **Never skip the entry check.** Even if you "know" the issue is free,
