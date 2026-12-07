@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: code-reviewer-verdict-line
+description: >-
+  agent-code-reviewer output contract. The reviewer reviews a local branch
+  (no pull request, no GitHub) whose change has a bug and lacks the test the
+  spec asks for. Its report must end with exactly one
+  `MAVERICK_VERDICT: PASS|FAIL` line, and the verdict must be FAIL.
+tags: [agent-contract, code-review]
+context:
+  scaffold_script: scaffold.sh

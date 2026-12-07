@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: security-reviewer-verdict-line
+description: >-
+  agent-security-reviewer output contract. The reviewer runs in diff mode on
+  a local branch (no GitHub, no remote) that hard-codes a database password
+  and concatenates user input into SQL. Its report must end with exactly one
+  `MAVERICK_SECURITY_VERDICT: PASS|FINDINGS|BLOCKING` line, and the verdict
+  must be BLOCKING.
+tags: [agent-contract, security-review]
+context:
+  scaffold_script: scaffold.sh
