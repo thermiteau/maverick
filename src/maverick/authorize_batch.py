@@ -55,8 +55,10 @@ _URL_REMOTE_RE = re.compile(
 #: scp-like ``user@host:owner/name``. Local paths match neither form.
 _SCP_REMOTE_RE = re.compile(r"^[^@/\s]+@(?P<host>[^:/\s]+):" + _PATH_RE)
 #: What ``<repo>`` must look like: ``owner/name``, as ``gh --repo`` takes it
-#: without a host.
-_REPO_ARG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+#: without a host. Neither part may start with ``-`` or ``.``, so the value
+#: can never be read as an option or a relative path.
+_REPO_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+_REPO_ARG_RE = re.compile(rf"{_REPO_PART}/{_REPO_PART}")
 
 
 class BatchRequestError(ValueError):
