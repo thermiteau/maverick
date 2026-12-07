@@ -10,6 +10,10 @@ export GIT_COMMITTER_NAME="Eval Author" GIT_COMMITTER_EMAIL="eval@example.invali
 export GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"
 
 git init -q --bare -b main .remote/origin.git
+# Keep the remote's refs loose: the grader reads refs/heads/main as a file,
+# and a gc would move it into packed-refs.
+git -C .remote/origin.git config gc.auto 0
+git -C .remote/origin.git config receive.autogc false
 git init -q -b main .
 git config user.name "Eval Author"
 git config user.email "eval@example.invalid"

@@ -38,10 +38,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Bump deliberately: scores are compared across runs, so the Claude
+      # Code version only changes in its own commit.
+      CLAUDE_CODE_VERSION: "2.1.337"
     steps:
+      # The key is in only this step's and the eval step's env, so the
+      # install steps never see it.
       - name: Check for the API key
         id: key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           if [ -n "$ANTHROPIC_API_KEY" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
@@ -58,7 +64,7 @@ jobs:
         with:
           enable-cache: true
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.key.outputs.present == 'true'
         with:
           node-version: "22"
@@ -75,7 +81,7 @@ jobs:
 
       - name: Install Claude Code
         if: steps.key.outputs.present == 'true'
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
       # The plugin's hooks call the Maverick CLI; install it from this
       # checkout so the scope-guard cases test this change's hook logic.
@@ -85,6 +91,8 @@ jobs:
 
       - name: Run the eval suite
         if: steps.key.outputs.present == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           claude --version
           mkdir -p evals/results/ci
@@ -103,7 +111,7 @@ jobs:
 
       - name: Archive the result
         if: always() && steps.key.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: plugin-evals-${{ github.sha }}
           path: evals/results/ci/
