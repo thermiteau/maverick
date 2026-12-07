@@ -121,7 +121,8 @@ jobs:
       # The kept sandboxes hold the traces: remove them once printed.
       - name: Remove the kept run directories
         if: always() && steps.key.outputs.present == 'true'
-        run: rm -rf "${TMPDIR:-/tmp}"/claude-eval-*
+        # The sandbox leaves some of them unwritable to the runner user.
+        run: sudo rm -rf "${TMPDIR:-/tmp}"/claude-eval-*
 
       # A run that stops at its case's max_turns is a budget problem, not a
       # behaviour failure: flag runs within one turn of the cap. Reads only
