@@ -1066,6 +1066,25 @@ class TestLinkedWorktree:
         allowed, reason = _judge(self._call(main, tree / ".github/workflows/x.yml"))
         assert allowed, reason
 
+    def test_relative_path_worktree_from_both_ends(self, main_and_worktree, tmp_path):
+        main, _ = main_and_worktree
+        tree = tmp_path / "rel"
+        added = subprocess.run(
+            ["git", "-C", str(main), "-c", "worktree.useRelativePaths=true",
+             "worktree", "add", "-q", "-b", "feat/8", str(tree)],
+            capture_output=True,
+        )
+        if added.returncode != 0 or (tree / ".git").read_text().startswith("gitdir: /"):
+            pytest.skip("this git does not write relative worktree paths")
+        allowed, reason = _judge(self._call(main, tree / ".github/workflows/x.yml"))
+        assert allowed, reason
+        assert _judge(self._call(tree, main / ".github/workflows/x.yml"))[0]
+
+    def test_relative_back_link_naming_another_checkout_asks(self, main_and_worktree):
+        main, tree = main_and_worktree
+        (main / ".git" / "worktrees" / "7" / "gitdir").write_text("../../../elsewhere/.git\n")
+        assert not _judge(self._call(main, tree / ".github/workflows/x.yml"))[0]
+
     def test_cwd_in_worktree_file_in_main(self, main_and_worktree):
         main, tree = main_and_worktree
         assert _judge(self._call(tree, main / ".github/workflows/x.yml"))[0]
@@ -1142,6 +1161,26 @@ class TestScriptFields:
         _workflow(repo, BUILD)
         got, reason = _judge(_write(repo, _build(old, new)))
         assert got is allowed, reason
+
+    def test_expression_cannot_move_from_working_directory_into_run(self, repo):
+        before = _build(
+            "        run: make check\n",
+            "        run: make check\n        working-directory: ${{ steps.a.outputs.dir }}\n",
+        )
+        after = _build(
+            "        run: make check\n",
+            "        run: cd ${{ steps.a.outputs.dir }} && make check\n",
+        )
+        _workflow(repo, before)
+        assert not _judge(_write(repo, after))[0]
+
+    def test_script_edit_beside_an_existing_working_directory_expression(self, repo):
+        before = _build(
+            "        run: make check\n",
+            "        run: make check\n        working-directory: ${{ steps.a.outputs.dir }}\n",
+        )
+        _workflow(repo, before)
+        assert _judge(_edit(repo, "run: make check", "run: make check --strict"))[0]
 
     def test_existing_custom_shell_kept_is_allowed(self, repo):
         shelled = _build("        run: make check\n", "        run: make check\n        shell: bash -e {0}\n")

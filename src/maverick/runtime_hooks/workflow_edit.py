@@ -249,7 +249,11 @@ def _same_repository(checkout: Path, cwd: Path) -> bool:
     back = _read(gitdir / "gitdir")
     if back is None:
         return False
-    return Path(os.path.realpath(back)) == Path(os.path.realpath(checkout / ".git"))
+    back_path = Path(back)
+    if not back_path.is_absolute():
+        # git writes this relative to the worktree's gitdir (worktree.useRelativePaths).
+        back_path = gitdir / back_path
+    return Path(os.path.realpath(back_path)) == Path(os.path.realpath(checkout / ".git"))
 
 
 def _repository_root(cwd: Path) -> Path | None:
@@ -504,17 +508,22 @@ def _risky_expressions(job: dict) -> Counter:
     found: Counter = Counter()
     for kind, text, bare in _fields(job):
         for expression in (" ".join(text.split()),) if bare else expr.expressions(text):
-            if not expr.is_harmless(expression, kind == "run"):
+            if not expr.is_harmless(expression, kind in _SCRIPT_KEYS):
                 found[(kind, expression)] += 1
     return found
 
 
 def _script_mentions(job: dict) -> int:
-    return sum(expr.untrusted_mentions(text) for kind, text, _ in _fields(job) if kind == "run")
+    return sum(
+        expr.untrusted_mentions(text) for kind, text, _ in _fields(job) if kind in _SCRIPT_KEYS
+    )
 
 
 def _fields(job: dict) -> Iterator[tuple[str, str, bool]]:
-    """The free strings of *job*, by kind: ``run``, ``env``, ``if`` or ``other``.
+    """The free strings of *job*, by kind: a script key, ``env``, ``if`` or ``other``.
+
+    ``shell`` and ``working-directory`` follow the script rules but are their
+    own kinds, so an expression cannot move from one of them into ``run``.
 
     Everything else in a job is compared for equality, so only these can
     carry a new expression.
@@ -527,7 +536,7 @@ def _fields(job: dict) -> Iterator[tuple[str, str, bool]]:
         if not isinstance(step, dict) or "uses" in step:
             continue
         for key, value in step.items():
-            kind = "run" if key in _SCRIPT_KEYS else key if key in ("env", "if") else "other"
+            kind = key if key in _SCRIPT_KEYS or key in ("env", "if") else "other"
             for text, bare in _strings(value, key):
                 yield kind, text, bare
 
